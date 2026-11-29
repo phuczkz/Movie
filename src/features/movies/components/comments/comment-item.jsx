@@ -189,15 +189,23 @@ function CommentItem({
         });
       }
 
-      // Xoá các thông báo liên quan
-      for (let i = 0; i < idsToDelete.length; i += 30) {
-        const chunk = idsToDelete.slice(i, i + 30);
-        const notifQ = query(
-          collection(db, "notifications"),
-          where("commentId", "in", chunk)
-        );
-        const notifSnap = await getDocs(notifQ);
-        notifSnap.forEach((d) => batch.delete(d.ref));
+      // Xoá các thông báo liên quan (chỉ Admin mới có quyền đọc toàn bộ collection notifications theo commentId;
+      // người dùng thường chỉ xóa thông báo của chính mình nếu có)
+      try {
+        for (let i = 0; i < idsToDelete.length; i += 30) {
+          const chunk = idsToDelete.slice(i, i + 30);
+          const notifQ = isAdmin
+            ? query(collection(db, "notifications"), where("commentId", "in", chunk))
+            : query(
+                collection(db, "notifications"),
+                where("userId", "==", user.uid),
+                where("commentId", "in", chunk)
+              );
+          const notifSnap = await getDocs(notifQ);
+          notifSnap.forEach((d) => batch.delete(d.ref));
+        }
+      } catch (notifErr) {
+        console.warn("Bỏ qua bước dọn thông báo:", notifErr);
       }
 
       await batch.commit();
@@ -215,6 +223,14 @@ function CommentItem({
       setDeleting(false);
     }
   };
+
+  const avatarSrc =
+    comment.userId === user?.uid ? currentUserAvatar : comment.photoURL;
+  const displayName =
+    comment.userId === user?.uid
+      ? userProfile?.displayName || user?.displayName || comment.displayName
+      : comment.displayName;
+  const proxiedAvatarSrc = getProxiedAvatar(avatarSrc);
 
   /* ── Submit reply ── */
   const handleSubmitReply = async (e) => {
@@ -326,15 +342,6 @@ function CommentItem({
       setSubmittingReply(false);
     }
   };
-
-  const avatarSrc =
-    comment.userId === user?.uid ? currentUserAvatar : comment.photoURL;
-  const displayName =
-    comment.userId === user?.uid
-      ? userProfile?.displayName || user?.displayName || comment.displayName
-      : comment.displayName;
-
-  const proxiedAvatarSrc = getProxiedAvatar(avatarSrc);
 
   return (
     <div className={isReply ? "relative" : ""}>

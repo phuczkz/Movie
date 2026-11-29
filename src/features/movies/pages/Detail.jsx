@@ -3,7 +3,7 @@ import {
 } from "lucide-react";
 import { doc, onSnapshot, increment, setDoc, serverTimestamp, arrayUnion } from "firebase/firestore";
 import { db } from '@/firebase.config.js';
-import { useMemo, useState, useEffect, useCallback } from "react";
+import { useMemo, useState, useEffect, useCallback, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import { useMovieDetail } from '@/features/movies/hooks/useMovieDetail.js';
@@ -34,7 +34,7 @@ const Detail = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { data, isLoading } = useMovieDetail(slug);
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const { loadProgress, clearProgress } = useWatchProgress();
   const { groups, currentSeason } = useSeries(data?.movie);
 
@@ -188,9 +188,12 @@ const Detail = () => {
     return () => clearTimeout(timer);
   }, []);
 
+  const trackedViewSlugRef = useRef(null);
   // ––– View Tracking Logic (Request Volume) –––
   useEffect(() => {
-    if (!slug || !db) return;
+    if (!slug || !db || authLoading || !movie?.name) return;
+    if (trackedViewSlugRef.current === slug) return;
+    trackedViewSlugRef.current = slug;
 
     const trackView = async () => {
       try {
@@ -214,7 +217,7 @@ const Detail = () => {
     };
 
     trackView();
-  }, [slug, movie, user]); // Count every visit (request) to this page
+  }, [slug, movie, user, authLoading]); // Count at most once per visit to this page
 
   const { data: cat1Pool = [] } = useMoviesList("latest", categorySlugs[0], {
     enabled: deferLoad && !!categorySlugs[0],

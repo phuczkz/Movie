@@ -6,7 +6,9 @@ import {
   orderBy,
   limit,
   onSnapshot,
-  getDocs
+  getDocs,
+  getCountFromServer,
+  where,
 } from "firebase/firestore";
 import { db } from '@/firebase.config.js';
 import { 
@@ -58,23 +60,31 @@ export default function AdminReports() {
   useEffect(() => {
     if (!db) return;
     
-    // Fetch users list & whitelisted count
-    getDocs(collection(db, "users"))
-      .then((snap) => {
+    // Fetch bounded users list for chart + exact aggregate counts
+    Promise.all([
+      getDocs(query(collection(db, "users"), limit(500))),
+      getCountFromServer(collection(db, "users")),
+      getCountFromServer(query(collection(db, "users"), where("isWhitelisted", "==", true))),
+    ])
+      .then(([snap, totalSnap, whitelistSnap]) => {
         const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setUsersDocs(docs);
-        const total = docs.length;
-        const whitelisted = docs.filter((d) => d.isWhitelisted === true).length;
-        setUsersStats({ totalUsers: total, whitelistedUsers: whitelisted });
+        setUsersStats({
+          totalUsers: totalSnap.data().count,
+          whitelistedUsers: whitelistSnap.data().count,
+        });
       })
       .catch((err) => console.warn("Failed to fetch users stats:", err));
 
-    // Fetch real total comments in Firestore
-    getDocs(collectionGroup(db, "items"))
-      .then((snap) => {
+    // Fetch bounded comments for chart + exact total count
+    Promise.all([
+      getDocs(query(collectionGroup(db, "items"), limit(500))),
+      getCountFromServer(collectionGroup(db, "items")),
+    ])
+      .then(([snap, countSnap]) => {
         const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setCommentsDocs(docs);
-        setTotalCommentsCount(docs.length);
+        setTotalCommentsCount(countSnap.data().count);
       })
       .catch((err) => console.warn("Failed to fetch comments count:", err));
 

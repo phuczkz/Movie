@@ -4,7 +4,7 @@ const SEO = ({ title, description, image, url, type = 'website' }) => {
   const siteName = 'KhoPhim';
   const defaultTitle = `${siteName} - Xem phim trực tuyến miễn phí`;
   const defaultDescription = 'Xem phim trực tuyến chất lượng cao, cập nhật liên tục các bộ phim mới nhất, phim hành động, tình cảm, hài hước và nhiều thể loại khác.';
-  const defaultImage = `${window.location.origin}/logo.png`; // Update with actual default image
+  const defaultImage = `${window.location.origin}/icons/logo.webp`;
 
   const seoTitle = title ? `${title} | ${siteName}` : defaultTitle;
   const seoDescription = description || defaultDescription;

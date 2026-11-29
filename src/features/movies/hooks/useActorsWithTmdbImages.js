@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { getTmdbPersonDetail, searchTmdbPerson } from '@/features/movies/api/tmdb';
 
-const tmdbApiKey = import.meta.env.VITE_TMDB_API_KEY;
+const hasTmdbProxy = Boolean(import.meta.env.VITE_TMDB_PROXY);
 const tmdbProfileBase = import.meta.env.VITE_TMDB_PROFILE_BASE || "";
 
 const normalizeNameKey = (name) => (name || "").toString().trim().toLowerCase();
@@ -50,7 +50,7 @@ export const useActorsWithTmdbImages = (actors = [], options = {}) => {
     ],
     enabled:
       enabled &&
-      Boolean(tmdbApiKey) &&
+      hasTmdbProxy &&
       Array.isArray(actors) &&
       actors.length > 0,
     staleTime: 24 * 60 * 60 * 1000,

@@ -60,7 +60,7 @@ export default function AnnouncementModal({ announcement, onConfirm, onClose }) 
               {/* Avatar Image */}
               <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-3xl sm:rounded-[2.5rem] overflow-hidden border border-white/10 shadow-2xl shrink-0 bg-[#0f0f0f] flex items-center justify-center">
                 <img
-                  src="/apple-touch-icon.png"
+                  src="/icons/icon.jpg"
                   alt="Admin Avatar"
                   className="w-full h-full object-cover scale-[1.9]"
                   onError={(e) => {

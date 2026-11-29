@@ -152,7 +152,7 @@ export function useNotificationsList() {
         versionKey,
         type: "announcement",
         senderName: "Ban Quản Trị",
-        senderAvatar: "/apple-touch-icon.png",
+        senderAvatar: "/icons/icon.jpg",
         movieName: ann.title || "Thông báo hệ thống",
         movieSlug: ann.movieSlug || "",
         content: cleanContent ? cleanContent.slice(0, 90) : "",

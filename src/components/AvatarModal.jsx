@@ -55,7 +55,6 @@ export default function AvatarModal({
 
     setUploading(true);
     try {
-      console.log("Starting client-side resize and Firestore upload...");
       await uploadAvatar(file);
       if (onSuccess) onSuccess("Đã cập nhật ảnh đại diện");
       onClose();

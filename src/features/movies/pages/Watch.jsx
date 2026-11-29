@@ -118,7 +118,7 @@ const Watch = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const playerRef = useRef(null);
-  const { user, userProfile } = useAuth();
+  const { user, userProfile, loading: authLoading } = useAuth();
   const { saveProgress, forceSave } = useWatchProgress();
 
   const [params, setParams] = useSearchParams();
@@ -448,8 +448,12 @@ const Watch = () => {
     if (changed) setParams(nextParams, { replace: true });
   }, [episodesForServer, activeServer, params, setParams]);
 
+  const trackedViewSlugRef = useRef(null);
   useEffect(() => {
-    if (!slug || !db) return;
+    if (!slug || !db || authLoading || !movie?.name) return;
+    if (trackedViewSlugRef.current === slug) return;
+    trackedViewSlugRef.current = slug;
+
     const updateData = {
       slug,
       name: movie?.name || movie?.title || slug,
@@ -464,7 +468,7 @@ const Watch = () => {
 
     setDoc(doc(db, "movieViews", slug), updateData, { merge: true })
       .catch(err => console.warn("[ViewTracking] Error updating views:", err));
-  }, [slug, movie, user]);
+  }, [slug, movie, user, authLoading]);
 
   const actors = useMemo(() => {
     const baseActors = baseMovie?.slug?.startsWith("tmdb-") ? baseMovie?.actor : null;
@@ -674,7 +678,7 @@ const Watch = () => {
                     <div className="relative">
                       <WatchChat
                         roomId={roomId}
-                        roomHostId={roomData?.hostId}
+                        roomHostId={roomData?.hostUid}
                         onInfoClick={isHost ? () => setIsWatchTogetherModalOpen(true) : undefined}
                         isActive={mobileTab === "watch_together" || isDesktop}
                         onUnreadChange={setUnreadCount}
@@ -747,7 +751,7 @@ const Watch = () => {
                   <div className="relative h-[500px]">
                     <WatchChat
                       roomId={roomId}
-                      roomHostId={roomData?.hostId}
+                      roomHostId={roomData?.hostUid}
                       onInfoClick={isHost ? () => setIsWatchTogetherModalOpen(true) : undefined}
                       isActive={sidebarTab === "watch_together" || !isDesktop}
                       onUnreadChange={setUnreadCount}

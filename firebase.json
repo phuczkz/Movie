@@ -51,7 +51,7 @@
         ]
       },
       {
-        "source": "/@(apple-touch-icon.png|player_poster.png)",
+        "source": "/icons/@(icon.jpg|logo.webp)",
         "headers": [
           {
             "key": "Cache-Control",

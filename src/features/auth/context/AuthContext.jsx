@@ -41,8 +41,6 @@ const awaitAuthStateInit = async (authMod, auth) => {
   });
 };
 
-const ADMIN_EMAIL = import.meta.env.VITE_ADMIN_EMAIL;
-
 const AuthContext = createContext({
   user: null,
   userProfile: null,
@@ -82,7 +80,7 @@ const buildDefaultProfile = (currentUser, serverTimestamp) => ({
   phoneNumber: currentUser.phoneNumber || "",
   birthday: "",
   photoURL: currentUser.photoURL || "",
-  role: currentUser.email === ADMIN_EMAIL ? "admin" : "user",
+  role: "user",
   isWhitelisted: false,
   readAnnouncements: [],
   createdAt: serverTimestamp(),
@@ -91,6 +89,7 @@ const buildDefaultProfile = (currentUser, serverTimestamp) => ({
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
+  const [tokenClaims, setTokenClaims] = useState({});
   const [loading, setLoading] = useState(true);
   const [userProfile, setUserProfile] = useState(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -219,6 +218,7 @@ export const AuthProvider = ({ children }) => {
           }
 
           if (!currentUser) {
+            setTokenClaims({});
             setUserProfile(null);
             setProfileLoading(false);
             setSavedMovieSlugs(new Set());
@@ -226,6 +226,11 @@ export const AuthProvider = ({ children }) => {
             setLoading(false);
             return;
           }
+
+          currentUser
+            .getIdTokenResult()
+            .then((res) => setTokenClaims(res?.claims || {}))
+            .catch(() => setTokenClaims({}));
 
           if (!config.db) {
             setProfileLoading(false);
@@ -289,9 +294,7 @@ export const AuthProvider = ({ children }) => {
                 data.ngaySinh
               );
 
-              const role =
-                data.role ||
-                (currentUser.email === ADMIN_EMAIL ? "admin" : "user");
+              const role = data.role || "user";
 
               const profile = {
                 id: snapshot.id,
@@ -301,6 +304,7 @@ export const AuthProvider = ({ children }) => {
                 phoneNumber: normalizePhoneNumber(rawPhone),
                 birthday: normalizeBirthday(rawBirthday),
                 role,
+                isSuperAdmin: data.isSuperAdmin === true,
                 isWhitelisted: data.isWhitelisted === true,
                 readAnnouncements: data.readAnnouncements || [],
                 photoURL: data.photoURL || currentUser.photoURL || "",
@@ -350,10 +354,16 @@ export const AuthProvider = ({ children }) => {
   }, [startFirebaseListeners]);
 
   const isSuperAdmin = Boolean(
-    user && ADMIN_EMAIL && user.email === ADMIN_EMAIL
+    user &&
+      (tokenClaims?.superAdmin === true ||
+        userProfile?.isSuperAdmin === true ||
+        userProfile?.role === "superadmin")
   );
   const isAdmin = Boolean(
-    isSuperAdmin || userProfile?.role === "admin"
+    user &&
+      (isSuperAdmin ||
+        tokenClaims?.admin === true ||
+        userProfile?.role === "admin")
   );
 
   const value = useMemo(
@@ -420,7 +430,6 @@ export const AuthProvider = ({ children }) => {
         );
 
         try {
-          console.log("Starting profile update with data:", data);
           const updateTask = (async () => {
             const userRef = firestoreMod.doc(
               config.db,
@@ -440,27 +449,22 @@ export const AuthProvider = ({ children }) => {
             }
 
             if (nextData.displayName) {
-              console.log("Updating displayName in Firebase Auth...");
               await authMod.updateProfile(currentUser, {
                 displayName: nextData.displayName,
               });
-              console.log("Auth displayName updated.");
             }
 
-            console.log("Updating Firestore document...");
             await firestoreMod.setDoc(
               userRef,
               { ...nextData, updatedAt: firestoreMod.serverTimestamp() },
               { merge: true }
             );
-            console.log("Firestore document updated.");
 
             setUserProfile((prev) => ({ ...prev, ...nextData }));
             return true;
           })();
 
           await Promise.race([updateTask, timeoutPromise]);
-          console.log("Profile update successful.");
         } catch (error) {
           console.error("Profile update error:", error);
           throw error;
@@ -479,8 +483,6 @@ export const AuthProvider = ({ children }) => {
         if (!currentUser) throw new Error("Cần đăng nhập để tải ảnh lên.");
 
         try {
-          console.log("Processing image for Firestore storage (Base64)...");
-
           // Image Resizing/Compression utility
           const base64 = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -510,7 +512,6 @@ export const AuthProvider = ({ children }) => {
             reader.onerror = reject;
           });
 
-          console.log("Image compressed. Base64 length:", base64.length);
           if (base64.length > 800000) {
             // Safety check for Firestore (~0.8MB)
             throw new Error(
@@ -518,19 +519,14 @@ export const AuthProvider = ({ children }) => {
             );
           }
 
-          console.log(
-            "Updating Firestore document only (Auth has 2048 char limit)..."
-          );
           const userRef = firestoreMod.doc(config.db, "users", currentUser.uid);
           await firestoreMod.setDoc(
             userRef,
             { photoURL: base64, updatedAt: firestoreMod.serverTimestamp() },
             { merge: true }
           );
-          console.log("Firestore document updated.");
 
           setUserProfile((prev) => ({ ...prev, photoURL: base64 }));
-          console.log("Profile updated successfully with Base64 in Firestore.");
           return base64;
         } catch (error) {
           console.error("Firestore Avatar Error:", error);
@@ -612,40 +608,52 @@ export const AuthProvider = ({ children }) => {
         }
       },
       createAccountByAdmin: async (email, password, displayName) => {
-        const [{ config, authMod, firestoreMod }, { initializeApp, getAuth }] = await Promise.all([
-          loadFirebaseSdk(),
-          import("firebase/app")
-        ]);
+        const [{ config, authMod, firestoreMod }, { initializeApp, deleteApp }, { getAuth }] =
+          await Promise.all([
+            loadFirebaseSdk(),
+            import("firebase/app"),
+            import("firebase/auth"),
+          ]);
 
-        // Initialize AdminApp on demand to save initial bundle size
-        const adminApp = initializeApp(config.firebaseConfig, "AdminApp_" + Date.now());
+        if (!config.firebaseConfig?.apiKey || !config.firebaseConfig?.projectId) {
+          return rejectIfMissing();
+        }
+
+        // Initialize AdminApp on demand to avoid signing out the current admin
+        const adminApp = initializeApp(
+          config.firebaseConfig,
+          "AdminApp_" + Date.now()
+        );
         const adminAuth = getAuth(adminApp);
 
-        // Use secondary auth to avoid signing out the current admin
-        const credential = await authMod.createUserWithEmailAndPassword(
-          adminAuth,
-          email,
-          password
-        );
-
-        const newUser = credential.user;
-
-        if (displayName) {
-          await authMod.updateProfile(newUser, { displayName });
-        }
-
-        if (config.db) {
-          const userRef = firestoreMod.doc(config.db, "users", newUser.uid);
-          const profileData = buildDefaultProfile(
-            newUser,
-            firestoreMod.serverTimestamp
+        try {
+          const credential = await authMod.createUserWithEmailAndPassword(
+            adminAuth,
+            email,
+            password
           );
-          if (displayName) profileData.displayName = displayName;
-          await firestoreMod.setDoc(userRef, profileData);
-        }
 
-        // Return the new user info but don't switch context
-        return credential;
+          const newUser = credential.user;
+
+          if (displayName) {
+            await authMod.updateProfile(newUser, { displayName });
+          }
+
+          if (config.db) {
+            const userRef = firestoreMod.doc(config.db, "users", newUser.uid);
+            const profileData = buildDefaultProfile(
+              newUser,
+              firestoreMod.serverTimestamp
+            );
+            if (displayName) profileData.displayName = displayName;
+            await firestoreMod.setDoc(userRef, profileData);
+          }
+
+          return credential;
+        } finally {
+          await authMod.signOut(adminAuth).catch(() => {});
+          await deleteApp(adminApp).catch(() => {});
+        }
       },
       deleteUserByAdmin: async (userId) => {
         const { config, firestoreMod } = await loadFirebaseSdk();

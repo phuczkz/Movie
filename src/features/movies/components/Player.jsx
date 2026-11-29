@@ -441,9 +441,6 @@ const Player = ({
           return;
         }
         if (video.currentTime < 5 && seekTarget > 10) {
-          console.log(
-            `[Player Watchdog] Đang ép video nhảy tới ${seekTarget}s...`
-          );
           try {
             if (typeof artInstanceRef.current.seek === "function") {
               artInstanceRef.current.seek(seekTarget);
@@ -615,14 +612,18 @@ const Player = ({
     if (nextEpBtnElRef.current) {
       const span = nextEpBtnElRef.current.querySelector("span");
       if (span) {
-        span.innerHTML = `
-          ${isLastEpisodeOfSeason && nextSeason
-            ? `<div style="font-size: 11px; opacity: 0.7; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.1em;">Hết Phần ${currentSeason || ""
-            }</div>
-               Chuyển sang <b>Phần ${nextSeason.season} (Tập 1)</b>`
-            : "Tập tiếp theo"
-          }
-        `;
+        if (isLastEpisodeOfSeason && nextSeason) {
+          span.replaceChildren();
+          const subDiv = document.createElement("div");
+          subDiv.style.cssText =
+            "font-size: 11px; opacity: 0.7; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.1em;";
+          subDiv.textContent = `Hết Phần ${currentSeason || ""}`;
+          const boldEl = document.createElement("b");
+          boldEl.textContent = `Phần ${nextSeason.season} (Tập 1)`;
+          span.append(subDiv, "Chuyển sang ", boldEl);
+        } else {
+          span.textContent = "Tập tiếp theo";
+        }
       }
 
       // If there is no next episode, hide the floating overlay immediately

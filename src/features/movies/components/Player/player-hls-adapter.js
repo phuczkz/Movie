@@ -34,9 +34,6 @@ export function createHlsCustomType({
 }) {
   return {
     m3u8: (videoEl, url, artObj) => {
-      // ── Performance timing ──
-      const t0 = performance.now();
-
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
         hlsInstanceRef.current = null;
@@ -60,31 +57,9 @@ export function createHlsCustomType({
 
       let networkRecoveryAttempts = 0;
       let mediaRecoveryAttempts = 0;
-      let desyncRecoveryAttempts = 0;
-
-      // Measure time to first frame
-      const onCanPlay = () => {
-        const elapsed = (performance.now() - t0).toFixed(0);
-        console.log(
-          `%c[Perf] ▶ Video ready in ${elapsed}ms`,
-          elapsed <= 200
-            ? "color: #10b981; font-weight: bold; font-size: 13px;"
-            : elapsed <= 500
-              ? "color: #f59e0b; font-weight: bold; font-size: 13px;"
-              : "color: #ef4444; font-weight: bold; font-size: 13px;"
-        );
-        videoEl.removeEventListener("canplay", onCanPlay);
-      };
-      videoEl.addEventListener("canplay", onCanPlay);
 
       // ── Quality selector từ manifest ──
       hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
-        const manifestTime = (performance.now() - t0).toFixed(0);
-        console.log(
-          `%c[Perf] 📋 Manifest parsed in ${manifestTime}ms (${data?.levels?.length || 0
-          } levels)`,
-          "color: #8b5cf6; font-weight: bold;"
-        );
 
         const art = artObj || artInstanceRef.current;
 
@@ -257,7 +232,6 @@ export function createHlsCustomType({
         videoEl,
         url,
         hlsInstanceRef,
-        desyncRecoveryAttempts,
       });
     },
   };

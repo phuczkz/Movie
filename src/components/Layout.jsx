@@ -15,7 +15,7 @@ const Layout = ({ children }) => {
 
   useEffect(() => {
     window.scrollTo(0, 0);
-  }, [location.pathname, location.search]);
+  }, [location.pathname]);
 
   return (
     <div className="bg-background text-slate-100 min-h-screen flex flex-col overflow-x-hidden">

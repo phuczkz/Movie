@@ -371,9 +371,9 @@ const Hero = ({ movie, movies = EMPTY_MOVIES }) => {
                     onError={(e) => {
                       if (!e.target.dataset.fallback) {
                         e.target.dataset.fallback = 'true';
-                        e.target.src = item?.poster_url || item?.thumb_url || '/apple-touch-icon.png';
+                        e.target.src = item?.poster_url || item?.thumb_url || '/icons/icon.jpg';
                       } else {
-                        e.target.src = '/apple-touch-icon.png';
+                        e.target.src = '/icons/icon.jpg';
                       }
                     }}
                   />

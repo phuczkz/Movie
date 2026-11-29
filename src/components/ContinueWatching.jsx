@@ -74,10 +74,15 @@ const ContinueWatching = () => {
                 ? item.episodeName
                 : `Tập ${item.episodeName}`;
 
+          const watchQuery = new URLSearchParams();
+          if (item.episodeSlug) watchQuery.set("episode", item.episodeSlug);
+          if (item.server) watchQuery.set("server", item.server);
+          const queryString = watchQuery.toString();
+
           return (
             <Link
               key={item.id}
-              to={`/watch/${item.slug}${item.episodeSlug ? `?episode=${item.episodeSlug}` : ""}${item.server ? `&server=${item.server}` : ""}`}
+              to={`/watch/${item.slug}${queryString ? `?${queryString}` : ""}`}
               state={{ initialTime: item.currentTime }}
               className="group relative flex-shrink-0 w-[140px] sm:w-[160px] md:w-[170px] flex flex-col"
             >

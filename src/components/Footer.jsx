@@ -10,7 +10,7 @@ const Footer = ({ className = "" }) => {
           "@type": "Organization",
           "name": "MovieSpace",
           "url": window.location.origin,
-          "logo": `${window.location.origin}/logo.png`,
+          "logo": `${window.location.origin}/icons/logo.webp`,
           "contactPoint": {
             "@type": "ContactPoint",
             "telephone": "+84-123-456-789",

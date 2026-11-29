@@ -12,7 +12,9 @@
 import { useState, useEffect, useMemo } from "react";
 import {
   collection,
+  limit,
   onSnapshot,
+  orderBy,
   query,
 } from "firebase/firestore";
 import { db } from "@/firebase.config.js";
@@ -26,7 +28,11 @@ export default function Comments({ movieSlug, movieName }) {
   // Lắng nghe tất cả docs trong items (cả comments lẫn replies)
   useEffect(() => {
     if (!db || !movieSlug) return;
-    const q = query(collection(db, `comments/${movieSlug}/items`));
+    const q = query(
+      collection(db, `comments/${movieSlug}/items`),
+      orderBy("createdAt", "desc"),
+      limit(300)
+    );
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {

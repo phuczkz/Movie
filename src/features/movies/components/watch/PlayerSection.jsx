@@ -98,7 +98,7 @@ const PlayerSection = memo(
           <div className="relative">
             <Player
               source={activeSource}
-              poster={movie?.thumb_url || movie?.poster_url || "/player_poster.png"}
+              poster={movie?.thumb_url || movie?.poster_url || "/icons/logo.webp"}
               title={movie?.name}
               subtitle={
                 activeEpisode?.name

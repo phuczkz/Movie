@@ -188,7 +188,7 @@ const DetailHero = ({
             <h1 className="text-3xl sm:text-4xl font-bold text-white drop-shadow-[0_2px_10px_rgba(0,0,0,1)]">
               {movie?.name || passedMovie?.name || "Đang tải tên phim..."}
             </h1>
-            {movie.origin_name ? (
+            {movie?.origin_name ? (
               <p className="hidden lg:block text-slate-100/90 text-sm font-medium drop-shadow-md">
                 Tên gốc: {movie.origin_name}
               </p>

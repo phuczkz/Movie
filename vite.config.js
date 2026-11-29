@@ -23,9 +23,10 @@ export default defineConfig({
         // These should load only when their dynamic imports are executed.
         return deps.filter((dep) => {
           return (
-            !dep.includes("vendor-hls") &&
-            !dep.includes("vendor-artplayer") &&
+            !dep.includes("hls") &&
+            !dep.includes("artplayer") &&
             !dep.includes("dash.all") &&
+            !dep.includes("Admin") &&
             !dep.includes("vendor-firebase")
           );
         });

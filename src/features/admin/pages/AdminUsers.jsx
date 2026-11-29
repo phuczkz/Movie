@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, lazy, Suspense } from "react";
-import { collection, getDocs } from "firebase/firestore";
+import { collection, getDocs, limit, query } from "firebase/firestore";
 import { db } from '@/firebase.config.js';
 import {
   Trash2,
@@ -56,7 +56,7 @@ export default function AdminUsers() {
   const fetchUsers = async () => {
     setLoading(true);
     try {
-      const snap = await getDocs(collection(db, "users"));
+      const snap = await getDocs(query(collection(db, "users"), limit(500)));
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       list.sort((a, b) => {
         const ta = a.createdAt?.toMillis?.() ?? 0;
@@ -102,12 +102,15 @@ export default function AdminUsers() {
     }
   };
 
-  const handleToggleRole = async (uid, currentRole, email) => {
+  const isSuperAdminRecord = (userObj) =>
+    Boolean(userObj?.isSuperAdmin === true || userObj?.role === "superadmin");
+
+  const handleToggleRole = async (uid, currentRole, email, targetUser) => {
     if (!isSuperAdmin) {
       alert("Chỉ Chủ sở hữu (Super Admin) mới có quyền thay đổi vai trò người dùng.");
       return;
     }
-    if (email === import.meta.env.VITE_ADMIN_EMAIL) {
+    if (isSuperAdminRecord(targetUser)) {
       alert("Không thể thay đổi vai trò của Chủ sở hữu!");
       return;
     }
@@ -147,8 +150,8 @@ export default function AdminUsers() {
     });
   }, [users, normalizedQuery]);
 
-  const handleDelete = (uid, email) => {
-    if (email === import.meta.env.VITE_ADMIN_EMAIL) {
+  const handleDelete = (uid, targetUser) => {
+    if (isSuperAdminRecord(targetUser)) {
       alert("Không thể xóa tài khoản của Super Admin!");
       return;
     }
@@ -358,7 +361,7 @@ export default function AdminUsers() {
             </thead>
             <tbody>
               {filteredUsers.map((u) => {
-                const isSuperAdminUser = u.email === import.meta.env.VITE_ADMIN_EMAIL;
+                const isSuperAdminUser = isSuperAdminRecord(u);
                 const isAdminUser = isSuperAdminUser || u.role === "admin";
                 return (
                   <tr
@@ -416,7 +419,7 @@ export default function AdminUsers() {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  handleToggleRole(u.id, u.role, u.email)
+                                  handleToggleRole(u.id, u.role, u.email, u)
                                 }
                                 className={`inline-flex size-8 items-center justify-center rounded-lg transition-colors ${
                                   isAdminUser
@@ -479,7 +482,7 @@ export default function AdminUsers() {
                             {!isSuperAdminUser && (
                               <button
                                 type="button"
-                                onClick={() => handleDelete(u.id, u.email)}
+                                onClick={() => handleDelete(u.id, u)}
                                 className="inline-flex size-8 items-center justify-center rounded-lg text-white/60 hover:bg-rose-500/15 hover:text-rose-300 transition-colors"
                                 aria-label="Xóa user"
                                 title="Xóa user"
@@ -505,7 +508,7 @@ export default function AdminUsers() {
                       ) : isSuperAdmin ? (
                         <button
                           type="button"
-                          onClick={() => handleToggleRole(u.id, u.role, u.email)}
+                          onClick={() => handleToggleRole(u.id, u.role, u.email, u)}
                           className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
                             isAdminUser
                               ? "bg-purple-500/15 text-purple-300 border-purple-500/30 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/30"
@@ -604,7 +607,7 @@ export default function AdminUsers() {
                         {!isSuperAdminUser && (
                           <button
                             type="button"
-                            onClick={() => handleDelete(u.id, u.email)}
+                            onClick={() => handleDelete(u.id, u)}
                             className="p-2 rounded-lg text-white/50 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
                             aria-label="Xóa user"
                             title="Xóa user"
