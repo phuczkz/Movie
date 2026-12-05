@@ -15,23 +15,48 @@ const getMovieContext = (movie) => {
 };
 
 const LOGO_CACHE_KEY = "tmdb_logo_cache_v3";
+const BACKDROP_CACHE_KEY = "tmdb_backdrop_cache_v2";
+const MAX_PERSISTED_CACHE_ENTRIES = 150;
+const MAX_SESSION_MISSES = 200;
+
+let _logoCacheMem = null;
+let _backdropCacheMem = null;
+const _noLogoHeroSlugs = new Set();
+
+const pruneObjectCache = (obj, maxEntries = MAX_PERSISTED_CACHE_ENTRIES) => {
+  const keys = Object.keys(obj);
+  if (keys.length <= maxEntries) return obj;
+  const excess = keys.length - maxEntries;
+  for (let i = 0; i < excess; i += 1) {
+    delete obj[keys[i]];
+  }
+  return obj;
+};
 
 const getPersistedLogos = () => {
+  if (_logoCacheMem) return _logoCacheMem;
   try {
     const raw = localStorage.getItem(LOGO_CACHE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && Object.keys(parsed).length > 0) return parsed;
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+        _logoCacheMem = pruneObjectCache(parsed);
+        return _logoCacheMem;
+      }
     }
     const oldRaw = localStorage.getItem("tmdb_logo_cache_v2");
     if (oldRaw) {
       const parsedOld = JSON.parse(oldRaw);
-      if (parsedOld && Object.keys(parsedOld).length > 0) return parsedOld;
+      if (parsedOld && typeof parsedOld === "object" && Object.keys(parsedOld).length > 0) {
+        _logoCacheMem = pruneObjectCache(parsedOld);
+        return _logoCacheMem;
+      }
     }
-    return {};
   } catch {
-    return {};
+    // ignore storage errors
   }
+  _logoCacheMem = {};
+  return _logoCacheMem;
 };
 
 const persistLogos = (items) => {
@@ -39,22 +64,44 @@ const persistLogos = (items) => {
     const cache = getPersistedLogos();
     let changed = false;
     items.forEach(({ slug, logo }) => {
-      // logo is now an object { url, lang } or a string (for old cache)
       if (!slug || !logo) return;
       const cached = cache[slug];
-      // Compare based on JSON stringification to detect changes
-      if (JSON.stringify(cached) !== JSON.stringify(logo)) {
+      if (
+        cached?.url !== logo?.url ||
+        cached?.lang !== logo?.lang ||
+        typeof cached === "string"
+      ) {
+        // Re-insert so recently used keys move to the end before pruning
+        delete cache[slug];
         cache[slug] = logo;
         changed = true;
       }
     });
     if (changed) {
+      pruneObjectCache(cache);
       localStorage.setItem(LOGO_CACHE_KEY, JSON.stringify(cache));
     }
   } catch (e) {
     console.warn("Failed to persist logos", e);
   }
 };
+
+const waitWithSignal = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 /**
  * Fetches the TMDB logo image URL for a given movie.
@@ -71,8 +118,8 @@ export const useMovieLogo = (movie) => {
   const { data: logoUrl = null, isLoading } = useQuery({
     // Include slug and tmdbId in queryKey so movies get separate cache
     queryKey: ["movie-logo", slug, name, originName, year, context.tmdbId],
-    queryFn: async () => {
-      const logoObj = await getTmdbLogo(name, originName, year, context);
+    queryFn: async ({ signal }) => {
+      const logoObj = await getTmdbLogo(name, originName, year, context, { signal });
       if (slug && logoObj && logoObj.url) {
         persistLogos([{ slug, logo: logoObj }]);
       }
@@ -119,12 +166,12 @@ export const useMovieLogos = (movies = []) => {
       return {
         // Include slug and tmdbId in queryKey so movies get separate cache
         queryKey: ["movie-logo", slug, name, originName, year, context.tmdbId],
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
           if (index > 0) {
             // Delay fetching logos for subsequent slides to prioritize the first slide's assets
-            await new Promise((resolve) => setTimeout(resolve, 1500 + index * 500));
+            await waitWithSignal(1500 + index * 500, signal);
           }
-          const logoObj = await getTmdbLogo(name, originName, year, context);
+          const logoObj = await getTmdbLogo(name, originName, year, context, { signal });
           if (slug && logoObj && logoObj.url) {
             persistLogos([{ slug, logo: logoObj }]);
           }
@@ -165,15 +212,22 @@ export const useMovieLogos = (movies = []) => {
   return { logoMap, isLoading };
 };
 
-const BACKDROP_CACHE_KEY = "tmdb_backdrop_cache_v2";
-
 const getPersistedBackdrops = () => {
+  if (_backdropCacheMem) return _backdropCacheMem;
   try {
     const raw = localStorage.getItem(BACKDROP_CACHE_KEY);
-    return raw ? JSON.parse(raw) : {};
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        _backdropCacheMem = pruneObjectCache(parsed);
+        return _backdropCacheMem;
+      }
+    }
   } catch {
-    return {};
+    // ignore storage errors
   }
+  _backdropCacheMem = {};
+  return _backdropCacheMem;
 };
 
 const persistBackdrops = (items) => {
@@ -183,11 +237,13 @@ const persistBackdrops = (items) => {
     items.forEach(({ slug, backdrop }) => {
       if (!slug || typeof backdrop !== "string" || !backdrop) return;
       if (cache[slug] !== backdrop) {
+        delete cache[slug];
         cache[slug] = backdrop;
         changed = true;
       }
     });
     if (changed) {
+      pruneObjectCache(cache);
       localStorage.setItem(BACKDROP_CACHE_KEY, JSON.stringify(cache));
     }
   } catch (e) {
@@ -213,11 +269,11 @@ export const useMovieBackdrops = (movies = []) => {
       return {
         // Include slug and tmdbId in queryKey so movies get separate cache
         queryKey: ["movie-backdrop", slug, name, originName, year, context.tmdbId],
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
           if (index > 0) {
-            await new Promise((resolve) => setTimeout(resolve, 1500 + index * 500));
+            await waitWithSignal(1500 + index * 500, signal);
           }
-          const backdrop = await getTmdbBackdrop(name, originName, year, context);
+          const backdrop = await getTmdbBackdrop(name, originName, year, context, { signal });
           if (slug && typeof backdrop === "string" && backdrop) {
             persistBackdrops([{ slug, backdrop }]);
           }
@@ -269,15 +325,22 @@ export const useHeroAssets = (movies = []) => {
 
       return {
         queryKey: ["movie-hero-assets", slug, name, originName, year, context.tmdbId],
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
           if (index > 0) {
             // Delay fetching assets cho các slide sau để ưu tiên slide đầu tiên hiển thị trước
-            await new Promise((resolve) => setTimeout(resolve, 1500 + index * 500));
+            await waitWithSignal(1500 + index * 500, signal);
           }
-          const assets = await getTmdbHeroAssets(name, originName, year, context);
+          const assets = await getTmdbHeroAssets(name, originName, year, context, { signal });
           if (slug && assets) {
             if (assets.logo && assets.logo.url) {
+              _noLogoHeroSlugs.delete(slug);
               persistLogos([{ slug, logo: assets.logo }]);
+            } else {
+              if (_noLogoHeroSlugs.size >= MAX_SESSION_MISSES) {
+                const oldest = _noLogoHeroSlugs.values().next().value;
+                if (oldest !== undefined) _noLogoHeroSlugs.delete(oldest);
+              }
+              _noLogoHeroSlugs.add(slug);
             }
             if (assets.backdrop) {
               persistBackdrops([{ slug, backdrop: assets.backdrop }]);
@@ -307,9 +370,7 @@ export const useHeroAssets = (movies = []) => {
 
           const backdrop = typeof cachedBg === "string" && cachedBg ? cachedBg : null;
 
-          // Only return initialData if logo exists in cache.
-          // If logo is missing, return undefined so React Query triggers queryFn immediately to fetch the logo.
-          if (logo) {
+          if (logo || _noLogoHeroSlugs.has(slug)) {
             return { logo, backdrop };
           }
           return undefined;

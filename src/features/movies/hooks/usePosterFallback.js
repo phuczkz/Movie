@@ -3,14 +3,43 @@ import { getMoviePosterFallbackChain, isSlowVodUrl } from "@/utils/image-helper.
 
 const DEFAULT_FALLBACK = "https://placehold.co/600x900/0f172a/94a3b8?text=loading";
 
-// Global cache các URL đã tải thành công trong session
+// Global cache các URL đã tải thành công trong session (giới hạn kích thước)
+const MAX_LOADED_CACHE = 2000;
 const globalLoadedImageCache = new Set();
+
+const markImageLoaded = (url) => {
+  if (!url) return;
+  if (!globalLoadedImageCache.has(url) && globalLoadedImageCache.size >= MAX_LOADED_CACHE) {
+    let pruned = 0;
+    for (const key of globalLoadedImageCache) {
+      globalLoadedImageCache.delete(key);
+      pruned += 1;
+      if (pruned >= 200) break;
+    }
+  }
+  globalLoadedImageCache.add(url);
+};
+
+// Global concurrency limiter cho Image probe để tránh bão request làm nghẽn connection pool
+const MAX_CONCURRENT_PROBES = 10;
+let activeProbeCount = 0;
+const probeQueue = [];
+
+const pumpProbeQueue = () => {
+  while (activeProbeCount < MAX_CONCURRENT_PROBES && probeQueue.length > 0) {
+    const task = probeQueue.shift();
+    if (task && !task.cancelled) {
+      activeProbeCount += 1;
+      task.start();
+    }
+  }
+};
 
 /**
  * Custom hook to manage movie image fallback URL chains with smart timeout.
  * Automatically cycles through direct CDN, worker proxy, and alternate extensions.
- * Implements a 2.5s client-side timeout (2.0s for slow vod) to prevent hanging
- * HTTP connections and browser connection pool starvation.
+ * Implements a concurrency-limited probe with client-side timeout (2.2s for slow vod, 3.5s otherwise)
+ * to prevent hanging HTTP connections and browser connection pool starvation.
  *
  * @param {Object} movie - Movie data object containing poster_url, thumb_url, etc.
  * @param {number} [width=360] - Optimization target width
@@ -18,6 +47,9 @@ const globalLoadedImageCache = new Set();
  * @param {string} [fallbackUrl=DEFAULT_FALLBACK] - Final fallback placeholder URL
  * @param {Function} [onLoadedOrFailed] - Callback when image finishes loading or exhausts all retries
  * @param {"poster"|"thumb"} [preferred="poster"] - "poster" | "thumb"
+ * @param {Object} [options]
+ * @param {boolean} [options.enabled=true] - Defer background probe/timeout until visible
+ * @param {boolean} [options.priority=false] - Prioritize probe at front of queue
  * @returns {{ posterSrc: string, handlePosterError: Function, handlePosterLoad: Function, isLoaded: boolean, posterFallbackChain: string[] }}
  */
 export const usePosterFallback = (
@@ -26,8 +58,11 @@ export const usePosterFallback = (
   quality = 80,
   fallbackUrl = DEFAULT_FALLBACK,
   onLoadedOrFailed,
-  preferred = "poster"
+  preferred = "poster",
+  options = {}
 ) => {
+  const { enabled = true, priority = false } = options;
+
   const posterFallbackChain = useMemo(() => {
     return getMoviePosterFallbackChain(movie, width, quality, preferred);
   }, [movie, width, quality, preferred]);
@@ -36,6 +71,12 @@ export const usePosterFallback = (
   const [retryIndex, setRetryIndex] = useState(0);
   const [loadedUrl, setLoadedUrl] = useState(null);
   const timerRef = useRef(null);
+  const activeCleanupRef = useRef(null);
+  const onLoadedOrFailedRef = useRef(onLoadedOrFailed);
+
+  useEffect(() => {
+    onLoadedOrFailedRef.current = onLoadedOrFailed;
+  }, [onLoadedOrFailed]);
 
   // Khi movie hoặc chain thay đổi, reset lại index và loadedUrl trong render
   if (prevChain !== posterFallbackChain) {
@@ -57,6 +98,11 @@ export const usePosterFallback = (
   );
 
   const advanceToNext = useCallback((failedSrc) => {
+    if (activeCleanupRef.current) {
+      const cleanup = activeCleanupRef.current;
+      activeCleanupRef.current = null;
+      cleanup();
+    }
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -67,95 +113,140 @@ export const usePosterFallback = (
         return prev;
       }
       const nextIdx = prev + 1;
-      if (nextIdx >= posterFallbackChain.length && typeof onLoadedOrFailed === "function") {
-        onLoadedOrFailed();
+      if (nextIdx >= posterFallbackChain.length && typeof onLoadedOrFailedRef.current === "function") {
+        onLoadedOrFailedRef.current();
       }
       return nextIdx;
     });
-  }, [posterFallbackChain, onLoadedOrFailed]);
+  }, [posterFallbackChain]);
 
   const handlePosterError = useCallback(() => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
     advanceToNext(currentSrc);
   }, [advanceToNext, currentSrc]);
 
   const handlePosterLoad = useCallback(() => {
+    if (activeCleanupRef.current) {
+      const cleanup = activeCleanupRef.current;
+      activeCleanupRef.current = null;
+      cleanup();
+    }
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
     if (currentSrc && currentSrc !== fallbackUrl) {
-      globalLoadedImageCache.add(currentSrc);
+      markImageLoaded(currentSrc);
     }
     setLoadedUrl(currentSrc);
-    if (typeof onLoadedOrFailed === "function") {
-      onLoadedOrFailed();
+    if (typeof onLoadedOrFailedRef.current === "function") {
+      onLoadedOrFailedRef.current();
     }
-  }, [currentSrc, fallbackUrl, onLoadedOrFailed]);
+  }, [currentSrc, fallbackUrl]);
 
-  // Bộ đếm Timeout cho từng candidate URL
+  // Bộ đếm Timeout cho từng candidate URL (chỉ kích hoạt khi enabled & theo hàng đợi giới hạn đồng thời)
   useEffect(() => {
-    if (!currentSrc || currentSrc === fallbackUrl) return;
+    if (!enabled || !currentSrc || currentSrc === fallbackUrl) return;
 
     if (globalLoadedImageCache.has(currentSrc)) {
       return;
     }
 
     let isCancelled = false;
-    const probe = new Image();
+    let effectDisposed = false;
+    let started = false;
+    let released = false;
+    let probe = null;
+    let task = null;
 
-    probe.onload = () => {
-      if (isCancelled) return;
+    const releaseSlot = () => {
+      if (started && !released) {
+        released = true;
+        activeProbeCount = Math.max(0, activeProbeCount - 1);
+        pumpProbeQueue();
+      }
+    };
+
+    const cleanupTask = () => {
+      isCancelled = true;
+      if (task) task.cancelled = true;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      globalLoadedImageCache.add(currentSrc);
-      setLoadedUrl(currentSrc);
-    };
-
-    probe.onerror = () => {
-      if (isCancelled) return;
-      advanceToNext(currentSrc);
-    };
-
-    // Với link upload/vod bị nghẽn: giới hạn 2000ms. Link khác 2500ms.
-    const timeoutMs = isSlowVodUrl(currentSrc) ? 2000 : 2500;
-
-    timerRef.current = setTimeout(() => {
-      if (isCancelled) return;
-      // TIMEOUT: Ngắt kết nối probe để giải phóng socket
-      probe.src = "";
-      advanceToNext(currentSrc);
-    }, timeoutMs);
-
-    probe.src = currentSrc;
-
-    if (probe.complete && probe.naturalWidth > 0) {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
+      if (probe) {
+        probe.onload = null;
+        probe.onerror = null;
+        probe.src = "";
+        probe = null;
       }
-      globalLoadedImageCache.add(currentSrc);
-      queueMicrotask(() => {
-        if (!isCancelled) {
-          setLoadedUrl(currentSrc);
+      releaseSlot();
+    };
+
+    task = {
+      cancelled: false,
+      start: () => {
+        if (isCancelled) return;
+        started = true;
+
+        if (globalLoadedImageCache.has(currentSrc)) {
+          releaseSlot();
+          if (!effectDisposed) setLoadedUrl(currentSrc);
+          return;
         }
-      });
+
+        probe = new Image();
+
+        probe.onload = () => {
+          if (isCancelled) return;
+          markImageLoaded(currentSrc);
+          cleanupTask();
+          if (!effectDisposed) setLoadedUrl(currentSrc);
+        };
+
+        probe.onerror = () => {
+          if (isCancelled) return;
+          cleanupTask();
+          advanceToNext(currentSrc);
+        };
+
+        // Với link upload/vod bị nghẽn: giới hạn 2200ms. Link khác 3500ms.
+        const timeoutMs = isSlowVodUrl(currentSrc) ? 2200 : 3500;
+
+        timerRef.current = setTimeout(() => {
+          if (isCancelled) return;
+          cleanupTask();
+          advanceToNext(currentSrc);
+        }, timeoutMs);
+
+        probe.src = currentSrc;
+
+        if (probe.complete && probe.naturalWidth > 0) {
+          markImageLoaded(currentSrc);
+          cleanupTask();
+          queueMicrotask(() => {
+            if (!effectDisposed) setLoadedUrl(currentSrc);
+          });
+        }
+      },
+    };
+
+    activeCleanupRef.current = cleanupTask;
+
+    if (priority) {
+      probeQueue.unshift(task);
+    } else {
+      probeQueue.push(task);
     }
+    pumpProbeQueue();
 
     return () => {
-      isCancelled = true;
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
+      effectDisposed = true;
+      if (activeCleanupRef.current === cleanupTask) {
+        activeCleanupRef.current = null;
       }
-      probe.src = "";
+      cleanupTask();
     };
-  }, [currentSrc, advanceToNext, fallbackUrl]);
+  }, [enabled, priority, currentSrc, advanceToNext, fallbackUrl]);
 
   return {
     posterSrc: currentSrc,

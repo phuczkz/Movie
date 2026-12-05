@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { usePosterFallback } from "@/features/movies/hooks/usePosterFallback.js";
 
@@ -5,11 +6,32 @@ const fallbackPoster =
   "https://placehold.co/120x180/0f172a/94a3b8?text=N/A";
 
 const RankingItem = ({ movie, index, isHiddenOnMobile }) => {
-  const { posterSrc, handlePosterError } = usePosterFallback(
+  const itemRef = useRef(null);
+  const [isInView, setIsInView] = useState(false);
+
+  useEffect(() => {
+    if (isInView || !itemRef.current) return undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setIsInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "250px", threshold: 0.01 }
+    );
+    observer.observe(itemRef.current);
+    return () => observer.disconnect();
+  }, [isInView]);
+
+  const { posterSrc, handlePosterError, handlePosterLoad } = usePosterFallback(
     movie,
     100,
     70,
-    fallbackPoster
+    fallbackPoster,
+    undefined,
+    "poster",
+    { enabled: isInView }
   );
 
   const episodeText = (() => {
@@ -30,6 +52,7 @@ const RankingItem = ({ movie, index, isHiddenOnMobile }) => {
 
   return (
     <Link
+      ref={itemRef}
       to={`/movie/${movie.slug}`}
       state={{ movie }}
       className={`${
@@ -51,6 +74,7 @@ const RankingItem = ({ movie, index, isHiddenOnMobile }) => {
           className="w-full h-full object-cover"
           loading="lazy"
           decoding="async"
+          onLoad={handlePosterLoad}
           onError={handlePosterError}
         />
       </div>

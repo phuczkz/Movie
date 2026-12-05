@@ -44,12 +44,14 @@ const TrendingCard = ({ movie, index }) => {
   const posterWidth = isMobileSize ? 240 : 360;
   const posterQuality = isMobileSize ? 70 : 80;
 
-  const { posterSrc: rawPosterSrc, handlePosterError } = usePosterFallback(
+  const { posterSrc: rawPosterSrc, handlePosterError, handlePosterLoad } = usePosterFallback(
     movie,
     posterWidth,
     posterQuality,
     fallbackPoster,
-    () => setLoaded(true)
+    () => setLoaded(true),
+    "poster",
+    { enabled: shouldLoad }
   );
 
   const posterSrc = shouldLoad
@@ -184,7 +186,10 @@ const TrendingCard = ({ movie, index }) => {
           loading="lazy"
           decoding="async"
           fetchPriority="low"
-          onLoad={() => setLoaded(true)}
+          onLoad={() => {
+            setLoaded(true);
+            handlePosterLoad();
+          }}
           onError={handlePosterError}
         />
 

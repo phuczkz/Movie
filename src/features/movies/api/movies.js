@@ -1,4 +1,5 @@
 
+import { isRequestCanceled } from "@/api/client";
 import {
   getTmdbDetailBySlug,
   getTmdbFullEpisodes,
@@ -15,12 +16,14 @@ import {
   getKKphimByCategory,
   getKKphimByCountry,
   getKKphimByYear,
+  trackKKphimController,
 } from "./movies2";
 import { isAdultMovie } from "@/utils/filter";
 import {
   getSecondaryEpisodes,
   getSecondaryDetail,
   searchSecondaryApi,
+  trackSecondaryController,
   SECONDARY_PROVIDER_KEY,
 } from "./supplementalApi";
 
@@ -270,17 +273,17 @@ const withFallback = async (fn, fallback = null) => {
   try {
     return await fn();
   } catch (error) {
-    if (
-      error?.response?.status !== 404 &&
-      error?.code !== "ERR_CANCELED" &&
-      error?.name !== "CanceledError" &&
-      error?.name !== "AbortError"
-    ) {
+    if (isRequestCanceled(error)) {
+      throw error;
+    }
+    if (error?.response?.status !== 404) {
       console.warn("[movie-api] Fallback data used:", error.message);
     }
     return fallback;
   }
 };
+
+const inFlightDetails = new Map();
 
 export const getLatest = getKKphimLatest;
 export const getSeries = getKKphimSeries;
@@ -290,8 +293,13 @@ export const getOphimHoatHinh = getKKphimHoatHinh;
 export const getCategory = getKKphimByCategory;
 export const getCountry = getKKphimByCountry;
 
-export const getDetail = (slug) =>
-  withFallback(
+export const getDetail = (slug) => {
+  if (!slug) return Promise.resolve({ movie: null, episodes: [] });
+  if (inFlightDetails.has(slug)) {
+    return inFlightDetails.get(slug);
+  }
+
+  const promise = withFallback(
     async () => {
       if (slug?.startsWith("tmdb-")) {
         const tmdbData = await getTmdbDetailBySlug(slug);
@@ -352,6 +360,7 @@ export const getDetail = (slug) =>
             }
           }
         } catch (e) {
+          if (isRequestCanceled(e)) throw e;
           console.warn("[getDetail] Error resolving alt tmdb episodes", e);
         }
 
@@ -369,89 +378,160 @@ export const getDetail = (slug) =>
 
         return tmdbData;
       }
-      const abortController = new AbortController();
-      const timeoutId = setTimeout(() => abortController.abort(), 8000); // 8 seconds global timeout for detail
 
-      // Fetch only from KKphim
+      // Start primary (KKphim) and secondary direct slug lookup IN PARALLEL
+      const kkController = new AbortController();
+      const untrackKk = trackKKphimController(kkController);
+      let kkTimedOut = false;
+      const kkTimeoutId = setTimeout(() => {
+        kkTimedOut = true;
+        kkController.abort();
+      }, 8000);
+
+      const secController = new AbortController();
+      const untrackSec = trackSecondaryController(secController);
+      let secMaxTimedOut = false;
+      const secMaxTimeoutId = setTimeout(() => {
+        secMaxTimedOut = true;
+        secController.abort();
+      }, 8000);
+
+      let secDirectSettled = false;
+      const secDirectPromise = getSecondaryDetail(slug, {
+        signal: secController.signal,
+      })
+        .catch(() => null)
+        .finally(() => {
+          secDirectSettled = true;
+          clearTimeout(secMaxTimeoutId);
+          untrackSec();
+        });
+
       let kkResult = null;
       try {
-        kkResult = await getKKphimDetail(slug, { signal: abortController.signal }).catch(
-          (err) => {
-            if (
-              err.name === "CanceledError" ||
-              err.code === "ERR_CANCELED" ||
-              err.name === "AbortError"
-            )
-              throw new Error("KKphim aborted");
-            throw err;
-          }
-        );
+        kkResult = await getKKphimDetail(slug, { signal: kkController.signal });
       } catch (error) {
-        if (
-          error.response?.status !== 404 &&
-          error.status !== 404 &&
-          !error.message.includes("aborted")
-        ) {
+        if (isRequestCanceled(error)) {
+          // Only swallow if KKphim itself timed out; if route changed, abort & propagate cancellation.
+          if (!kkTimedOut) {
+            secController.abort();
+            throw error;
+          }
+        } else if (error.response?.status !== 404 && error.status !== 404) {
           console.warn("[getDetail] KKphim failed", error.message);
         }
+      } finally {
+        clearTimeout(kkTimeoutId);
+        untrackKk();
       }
-      clearTimeout(timeoutId);
 
       const { movie: kkMovie, episodes: kkEpisodes = [] } = kkResult || {};
 
       let secondaryResult = null;
       if (kkMovie?.name) {
-        // Fetch supplemental episodes from secondary source (non-blocking, best-effort)
-        try {
-          secondaryResult = await getSecondaryEpisodes(
-            slug,
-            kkMovie.name,
-            kkMovie.origin_name,
-            kkMovie.year
-          );
-        } catch (e) {
-          if (
-            e?.response?.status !== 404 &&
-            e?.status !== 404 &&
-            e?.code !== "ERR_CANCELED" &&
-            e?.name !== "CanceledError" &&
-            e?.name !== "AbortError"
-          ) {
-            console.warn("[getDetail] Secondary source fetch failed", e?.message);
+        // KKphim succeeded: cap remaining wait on direct secondary lookup to 2000ms
+        let secGraceTimedOut = false;
+        if (!secDirectSettled) {
+          let graceTimer = null;
+          try {
+            await Promise.race([
+              secDirectPromise,
+              new Promise((resolve) => {
+                graceTimer = setTimeout(resolve, 2000);
+              }),
+            ]);
+          } finally {
+            if (graceTimer) clearTimeout(graceTimer);
+          }
+          if (!secDirectSettled) {
+            secGraceTimedOut = true;
+            secController.abort();
+          }
+        }
+        secondaryResult = (secDirectSettled && !secGraceTimedOut && !secMaxTimedOut)
+          ? await secDirectPromise
+          : null;
+
+        // Only run keyword fallback search if direct slug genuinely missed (not timed out / route-canceled)
+        if (
+          !secondaryResult?.episodes?.length &&
+          secDirectSettled &&
+          !secGraceTimedOut &&
+          !secMaxTimedOut &&
+          !secController.signal.aborted
+        ) {
+          const fallbackSecController = new AbortController();
+          const untrackFallbackSec = trackSecondaryController(fallbackSecController);
+          let fallbackTimedOut = false;
+          const fallbackTimer = setTimeout(() => {
+            fallbackTimedOut = true;
+            fallbackSecController.abort();
+          }, 2800);
+          try {
+            secondaryResult = await getSecondaryEpisodes(
+              slug,
+              kkMovie.name,
+              kkMovie.origin_name,
+              kkMovie.year,
+              {
+                signal: fallbackSecController.signal,
+                skipDirect: true,
+                timeout: 2600,
+              }
+            );
+          } catch (e) {
+            if (isRequestCanceled(e) && !fallbackTimedOut) {
+              throw e;
+            }
+            if (e?.response?.status !== 404 && e?.status !== 404 && !isRequestCanceled(e)) {
+              console.warn("[getDetail] Secondary source fetch failed", e?.message);
+            }
+          } finally {
+            clearTimeout(fallbackTimer);
+            untrackFallbackSec();
           }
         }
       } else {
-        // KKphim has no movie for this slug (movie only exists on secondary source).
-        // Fetch movie details and episodes directly from secondary source.
-        try {
-          secondaryResult = await getSecondaryDetail(slug, { signal: abortController.signal });
-          if (!secondaryResult?.movie) {
-            const cleanSlug = slug
-              .replace(/[-_]/g, " ")
-              .replace(/\b(and|va|full|hd|raw|sub|tap|phim)\b/gi, " ")
-              .replace(/\s+/g, " ")
-              .trim();
-            if (cleanSlug) {
-              const hits = await searchSecondaryApi(cleanSlug);
+        // KKphim has no movie for this slug: wait for full secondary direct result,
+        // then fall back to secondary keyword search if needed.
+        secondaryResult = await secDirectPromise;
+        if (!secondaryResult?.movie && (!secController.signal.aborted || secMaxTimedOut)) {
+          const cleanSlug = slug
+            .replace(/[-_]/g, " ")
+            .replace(/\b(and|va|full|hd|raw|sub|tap|phim)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (cleanSlug) {
+            const fallbackSecController = new AbortController();
+            const untrackFallbackSec = trackSecondaryController(fallbackSecController);
+            let fallbackTimedOut = false;
+            const fallbackTimer = setTimeout(() => {
+              fallbackTimedOut = true;
+              fallbackSecController.abort();
+            }, 6000);
+            try {
+              const hits = await searchSecondaryApi(cleanSlug, 1, {
+                signal: fallbackSecController.signal,
+              });
               const bestHit = hits?.find(
                 (h) => h?.slug === slug || (h?.name && cleanSlug.includes(h.name.toLowerCase()))
               );
               if (bestHit?.slug) {
                 secondaryResult = await getSecondaryDetail(bestHit.slug, {
-                  signal: abortController.signal,
+                  signal: fallbackSecController.signal,
                 });
               }
+            } catch (e) {
+              if (isRequestCanceled(e) && !fallbackTimedOut) {
+                throw e;
+              }
+              if (e?.response?.status !== 404 && e?.status !== 404 && !isRequestCanceled(e)) {
+                console.warn("[getDetail] Secondary direct detail fetch failed", e?.message);
+              }
+            } finally {
+              clearTimeout(fallbackTimer);
+              untrackFallbackSec();
             }
-          }
-        } catch (e) {
-          if (
-            e?.response?.status !== 404 &&
-            e?.status !== 404 &&
-            e?.code !== "ERR_CANCELED" &&
-            e?.name !== "CanceledError" &&
-            e?.name !== "AbortError"
-          ) {
-            console.warn("[getDetail] Secondary direct detail fetch failed", e?.message);
           }
         }
       }
@@ -506,6 +586,13 @@ export const getDetail = (slug) =>
       );
 
       if (!isTrailerMovie && (!episodes || episodes.length === 0) && slug) {
+        const altKkController = new AbortController();
+        const untrackAltKk = trackKKphimController(altKkController);
+        let altTimedOut = false;
+        const altTimer = setTimeout(() => {
+          altTimedOut = true;
+          altKkController.abort();
+        }, 4500);
         try {
           const cleanKeyword = slug
             .replace(/[-_]/g, " ")
@@ -513,7 +600,9 @@ export const getDetail = (slug) =>
             .replace(/\s+/g, " ")
             .trim();
           if (cleanKeyword && movie?.name) {
-            const hits = await searchKKphim(cleanKeyword).catch(() => []);
+            const hits = await searchKKphim(cleanKeyword, 1, 24, {
+              signal: altKkController.signal,
+            }).catch(() => []);
             const normalized = (text) => (text || "").toLowerCase().trim();
             const namesToMatch = [movie.name, movie.origin_name]
               .filter(Boolean)
@@ -534,9 +623,9 @@ export const getDetail = (slug) =>
             });
 
             if (bestHit?.slug) {
-              const altDetail = await getKKphimDetail(bestHit.slug).catch(
-                () => null
-              );
+              const altDetail = await getKKphimDetail(bestHit.slug, {
+                signal: altKkController.signal,
+              }).catch(() => null);
               if (altDetail && altDetail.episodes?.length) {
                 return {
                   movie: movie?.name ? movie : altDetail.movie,
@@ -549,14 +638,26 @@ export const getDetail = (slug) =>
             }
           }
         } catch (e) {
+          if (isRequestCanceled(e) && !altTimedOut) {
+            throw e;
+          }
           console.warn("[getDetail] final fallback search error", e);
+        } finally {
+          clearTimeout(altTimer);
+          untrackAltKk();
         }
       }
 
       return { movie, episodes };
     },
     { movie: null, episodes: [] }
-  );
+  ).finally(() => {
+    inFlightDetails.delete(slug);
+  });
+
+  inFlightDetails.set(slug, promise);
+  return promise;
+};
 
 export const searchMovies = searchKKphim;
 export const getByYear = getKKphimByYear;

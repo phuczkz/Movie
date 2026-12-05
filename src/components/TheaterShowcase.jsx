@@ -21,8 +21,25 @@ const loadedTheaterCache = new Set();
  */
 const TheaterCard = ({ movie, priority = false }) => {
   const [loaded, setLoaded] = useState(false);
+  const [isInView, setIsInView] = useState(priority);
+  const cardRef = useRef(null);
   const imgRef = useRef(null);
   const isMobileSize = isMobile();
+
+  useEffect(() => {
+    if (priority || isInView || !cardRef.current) return undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setIsInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "350px", threshold: 0.01 }
+    );
+    observer.observe(cardRef.current);
+    return () => observer.disconnect();
+  }, [priority, isInView]);
 
   const {
     posterSrc: thumbSrc,
@@ -35,7 +52,8 @@ const TheaterCard = ({ movie, priority = false }) => {
     isMobileSize ? 70 : 80,
     fallbackThumb,
     () => setLoaded(true),
-    "thumb"
+    "thumb",
+    { enabled: priority || isInView, priority }
   );
 
   const isCached = Boolean(thumbSrc && loadedTheaterCache.has(thumbSrc));
@@ -66,6 +84,7 @@ const TheaterCard = ({ movie, priority = false }) => {
 
   return (
     <Link
+      ref={cardRef}
       to={`/movie/${movie.slug}`}
       state={{ movie }}
       className="group relative flex-shrink-0 w-[85vw] sm:w-[400px] lg:w-[440px] snap-start"

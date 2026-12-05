@@ -7,8 +7,13 @@ import {
 } from "react-router-dom";
 import PageTransition from '@/components/PageTransition.jsx';
 import Layout from '@/components/Layout.jsx';
-import { cancelAllPendingRequests } from '@/api/client';
+import {
+  cancelAllPendingRequests,
+  getRequestEpoch,
+  syncRouteEpoch,
+} from '@/api/client';
 import { cancelAllKKphimRequests } from '@/features/movies/api/movies2';
+import { cancelAllTmdbRequests } from '@/features/movies/api/tmdb';
 
 const Home = lazy(() => import('@/features/movies/pages/Home.jsx'));
 const Category = lazy(() => import('@/features/movies/pages/Category.jsx'));
@@ -27,12 +32,18 @@ const NotFound = lazy(() => import('@/components/NotFound.jsx'));
 function App() {
   const location = useLocation();
 
-  // ── Cancel stale API requests on route change ──
-  // When user navigates away, all in-flight Ophim/KKphim requests are aborted
-  // immediately, freeing network connections for the new page.
+  // Advance the request epoch when the route changes before child route components
+  // mount and subscribe to new queries, so incoming route requests are never aborted.
+  syncRouteEpoch(location.pathname);
+
+  // ── Cancel stale API requests from previous routes ──
+  // Aborts only in-flight requests from older epochs, freeing network connections
+  // for the new page without killing the new page's own initial queries.
   useEffect(() => {
-    cancelAllPendingRequests();
-    cancelAllKKphimRequests();
+    const currentEpoch = getRequestEpoch();
+    cancelAllPendingRequests(currentEpoch);
+    cancelAllKKphimRequests(currentEpoch);
+    cancelAllTmdbRequests(currentEpoch);
   }, [location.pathname]);
 
   return (

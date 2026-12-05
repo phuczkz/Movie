@@ -9,7 +9,7 @@ const FALLBACK_POSTER =
   "https://placehold.co/120x180/0f172a/94a3b8?text=No+Image";
 
 const SearchResultItem = ({ movie, onSelect }) => {
-  const { posterSrc, handlePosterError } = usePosterFallback(
+  const { posterSrc, handlePosterError, handlePosterLoad } = usePosterFallback(
     movie,
     120,
     70,
@@ -27,6 +27,7 @@ const SearchResultItem = ({ movie, onSelect }) => {
         alt={movie.name}
         className="w-12 h-16 rounded-md object-cover flex-shrink-0 bg-slate-800"
         loading="lazy"
+        onLoad={handlePosterLoad}
         onError={handlePosterError}
       />
       <div className="min-w-0">

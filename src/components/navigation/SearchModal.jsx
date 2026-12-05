@@ -11,7 +11,7 @@ const FALLBACK_POSTER =
 
 // Mục kết quả tìm kiếm nhanh - không thêm tag HD/FHD
 const QuickResultItem = ({ movie, onSelect }) => {
-  const { posterSrc, handlePosterError } = usePosterFallback(
+  const { posterSrc, handlePosterError, handlePosterLoad } = usePosterFallback(
     movie,
     120,
     70,
@@ -29,6 +29,7 @@ const QuickResultItem = ({ movie, onSelect }) => {
         alt={movie.name}
         className="w-10 h-14 rounded-lg object-cover flex-shrink-0 bg-slate-800"
         loading="lazy"
+        onLoad={handlePosterLoad}
         onError={handlePosterError}
       />
       <div className="min-w-0 flex-1">

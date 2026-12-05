@@ -12,15 +12,37 @@ import { getOptimizedBanner } from "@/utils/image-helper.js";
 const fallbackImage = "https://placehold.co/1280x720/0f172a/94a3b8?text=Anime";
 
 const AnimeThumbnailButton = ({ mItem, isActive, onClick, fallbackImg }) => {
-    const { posterSrc, handlePosterError } = usePosterFallback(
+    const btnRef = useRef(null);
+    const [isInView, setIsInView] = useState(false);
+
+    useEffect(() => {
+        if (isInView || !btnRef.current) return undefined;
+        const observer = new IntersectionObserver(
+            ([entry]) => {
+                if (entry.isIntersecting) {
+                    setIsInView(true);
+                    observer.disconnect();
+                }
+            },
+            { rootMargin: "200px", threshold: 0.01 }
+        );
+        observer.observe(btnRef.current);
+        return () => observer.disconnect();
+    }, [isInView]);
+
+    const { posterSrc, handlePosterError, handlePosterLoad } = usePosterFallback(
         mItem,
         140,
         85,
-        fallbackImg
+        fallbackImg,
+        undefined,
+        "poster",
+        { enabled: isInView }
     );
 
     return (
         <button
+            ref={btnRef}
             type="button"
             onClick={onClick}
             className={`group relative flex-shrink-0 rounded-xl overflow-hidden transition-all duration-300 focus:outline-none shadow-md ${isActive
@@ -34,6 +56,7 @@ const AnimeThumbnailButton = ({ mItem, isActive, onClick, fallbackImg }) => {
                 className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                 loading="lazy"
                 decoding="async"
+                onLoad={handlePosterLoad}
                 onError={handlePosterError}
             />
         </button>

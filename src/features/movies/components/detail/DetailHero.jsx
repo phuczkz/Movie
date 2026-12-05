@@ -190,12 +190,18 @@ const DetailHero = ({
     passedMovie?.poster_url || movie?.poster_url,
     500
   );
-  const { posterSrc: heroPosterSrc, handlePosterError: handleHeroPosterError } = usePosterFallback(
+  const {
+    posterSrc: heroPosterSrc,
+    handlePosterError: handleHeroPosterError,
+    handlePosterLoad: handleHeroPosterLoad,
+  } = usePosterFallback(
     heroMovieObj,
     500,
     85,
     fallbackHeroPoster,
-    () => setPosterLoaded(true)
+    () => setPosterLoaded(true),
+    "poster",
+    { priority: true }
   );
 
   const handleWatchClick = (e) => {
@@ -278,7 +284,10 @@ const DetailHero = ({
                 posterLoaded ? "opacity-100" : "opacity-0"
               }`}
               fetchPriority="high"
-              onLoad={() => setPosterLoaded(true)}
+              onLoad={() => {
+                setPosterLoaded(true);
+                handleHeroPosterLoad();
+              }}
               onError={handleHeroPosterError}
             />
           </div>

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { createRequestTracker, isRequestCanceled } from "@/api/client";
 import { filterAdultMovies, isAdultMovie, isForbiddenGenre } from '@/utils/filter';
 import { normalizeImageUrl } from '@/utils/image-helper';
 import {
@@ -11,6 +12,7 @@ import {
   getSecondaryByCountry,
   getSecondaryByYear,
   searchSecondaryApi,
+  trackSecondaryController,
   cancelAllSecondaryRequests,
 } from "./supplementalApi";
 
@@ -43,111 +45,88 @@ const imageCdn = (import.meta.env.VITE_KKPHIM_IMAGE_CDN || "").replace(
 const placeholder = "https://placehold.co/600x900/0f172a/94a3b8?text=No+Image";
 
 // ── Request cancellation system (mirrors client.js) ──
-let _pendingControllers = new Set();
+const kkphimTracker = createRequestTracker();
 
 const kkphim = axios.create({
   baseURL: apiBase,
   timeout: 8000,
 });
 
-// Auto-attach AbortController to every request
-kkphim.interceptors.request.use((config) => {
-  if (!config.signal) {
-    const controller = new AbortController();
-    config.signal = controller.signal;
-    config._abortController = controller;
-    _pendingControllers.add(controller);
-  }
-
-  return config;
-});
-
-kkphim.interceptors.response.use(
-  (response) => {
-    if (response.config._abortController) {
-      _pendingControllers.delete(response.config._abortController);
-    }
-    
-    // Patch image paths for KKPhim Format 2 API which omits the date folder in poster_url
-    const data = response.data;
-    if (data?.data?.items && data?.data?.seoOnPage?.og_image) {
-      const items = data.data.items;
-      const ogImages = Array.isArray(data.data.seoOnPage.og_image) ? data.data.seoOnPage.og_image : [];
-      const cdn = data.data.APP_DOMAIN_CDN_IMAGE || "https://img.phimapi.com";
-      
-      items.forEach((item) => {
-        if (!item.poster_url) return;
-
-        // Special case: KKphim list API returns danviet.vn without i.ex-cdn.com
-        if (item.poster_url.includes("danviet.vn/files/") && !item.poster_url.includes("i.ex-cdn.com")) {
-          const after = item.poster_url.substring(item.poster_url.indexOf("danviet.vn/files/"));
-          item.poster_url = `https://i.ex-cdn.com/${after}`;
-          return;
-        }
-        
-        // Check if poster is already a full external URL or domain (e.g. danviet.vn/...)
-        if (item.poster_url.startsWith("http://") || item.poster_url.startsWith("https://")) {
-          // already full URL
-        } else if (/^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(item.poster_url)) {
-          item.poster_url = `https://${item.poster_url}`;
-        } else {
-          const p_file = item.poster_url.split('/').pop();
-          const t_file = (item.thumb_url || '').split('/').pop();
-          
-          const p_full = ogImages.find(img => typeof img === "string" && img.endsWith('/' + p_file));
-          if (p_full) {
-            if (p_full.includes("danviet.vn/files/") && !p_full.includes("i.ex-cdn.com")) {
-              const after = p_full.substring(p_full.indexOf("danviet.vn/files/"));
-              item.poster_url = `https://i.ex-cdn.com/${after}`;
-            } else if (p_full.startsWith("http://") || p_full.startsWith("https://")) {
-              item.poster_url = p_full;
-            } else if (/^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(p_full)) {
-              item.poster_url = `https://${p_full}`;
-            } else {
-              item.poster_url = `${cdn}/${p_full.replace(/^\//, '')}`;
-            }
-
-            // Only overwrite thumb if thumb doesn't already have its own folder
-            if (t_file && item.thumb_url && !item.thumb_url.includes('/') && !p_full.includes('.')) {
-              const folder = p_full.substring(0, p_full.lastIndexOf('/'));
-              item.thumb_url = `${cdn}/${folder}/${t_file}`;
-            }
-          }
-        }
-
-        if (item.thumb_url && /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(item.thumb_url)) {
-          item.thumb_url = `https://${item.thumb_url}`;
-        }
-      });
-    }
-
-    return response;
-  },
-  (error) => {
-    if (error.config?._abortController) {
-      _pendingControllers.delete(error.config._abortController);
-    }
-    if (axios.isCancel(error) || error.name === "CanceledError" || error.code === "ERR_CANCELED") {
-      return Promise.reject(error);
-    }
-    const message =
-      error?.response?.data?.msg ||
-      error?.response?.data?.message ||
-      error.message ||
-      "KKphim request failed";
-    return Promise.reject(new Error(message));
-  }
+// Auto-attach epoch-tagged AbortController and normalize image paths
+kkphimTracker.attachInterceptors(
+  kkphim,
+  (error) =>
+    error?.response?.data?.msg ||
+    error?.response?.data?.message ||
+    error.message ||
+    "KKphim request failed"
 );
 
+kkphim.interceptors.response.use((response) => {
+  // Patch image paths for KKPhim Format 2 API which omits the date folder in poster_url
+  const data = response.data;
+  if (data?.data?.items && data?.data?.seoOnPage?.og_image) {
+    const items = data.data.items;
+    const ogImages = Array.isArray(data.data.seoOnPage.og_image) ? data.data.seoOnPage.og_image : [];
+    const cdn = data.data.APP_DOMAIN_CDN_IMAGE || "https://img.phimapi.com";
+
+    items.forEach((item) => {
+      if (!item.poster_url) return;
+
+      // Special case: KKphim list API returns danviet.vn without i.ex-cdn.com
+      if (item.poster_url.includes("danviet.vn/files/") && !item.poster_url.includes("i.ex-cdn.com")) {
+        const after = item.poster_url.substring(item.poster_url.indexOf("danviet.vn/files/"));
+        item.poster_url = `https://i.ex-cdn.com/${after}`;
+        return;
+      }
+
+      // Check if poster is already a full external URL or domain (e.g. danviet.vn/...)
+      if (item.poster_url.startsWith("http://") || item.poster_url.startsWith("https://")) {
+        // already full URL
+      } else if (/^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(item.poster_url)) {
+        item.poster_url = `https://${item.poster_url}`;
+      } else {
+        const p_file = item.poster_url.split('/').pop();
+        const t_file = (item.thumb_url || '').split('/').pop();
+
+        const p_full = ogImages.find(img => typeof img === "string" && img.endsWith('/' + p_file));
+        if (p_full) {
+          if (p_full.includes("danviet.vn/files/") && !p_full.includes("i.ex-cdn.com")) {
+            const after = p_full.substring(p_full.indexOf("danviet.vn/files/"));
+            item.poster_url = `https://i.ex-cdn.com/${after}`;
+          } else if (p_full.startsWith("http://") || p_full.startsWith("https://")) {
+            item.poster_url = p_full;
+          } else if (/^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(p_full)) {
+            item.poster_url = `https://${p_full}`;
+          } else {
+            item.poster_url = `${cdn}/${p_full.replace(/^\//, '')}`;
+          }
+
+          // Only overwrite thumb if thumb doesn't already have its own folder
+          if (t_file && item.thumb_url && !item.thumb_url.includes('/') && !p_full.includes('.')) {
+            const folder = p_full.substring(0, p_full.lastIndexOf('/'));
+            item.thumb_url = `${cdn}/${folder}/${t_file}`;
+          }
+        }
+      }
+
+      if (item.thumb_url && /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\//.test(item.thumb_url)) {
+        item.thumb_url = `https://${item.thumb_url}`;
+      }
+    });
+  }
+
+  return response;
+});
+
+export const trackKKphimController = kkphimTracker.trackController;
+
 /**
- * Cancel all pending KKphim and Secondary API requests.
+ * Cancel pending KKphim and Secondary API requests (optionally before `beforeEpoch`).
  */
-export const cancelAllKKphimRequests = () => {
-  _pendingControllers.forEach((controller) => {
-    try { controller.abort(); } catch { /* ignore */ }
-  });
-  _pendingControllers.clear();
-  cancelAllSecondaryRequests();
+export const cancelAllKKphimRequests = (beforeEpoch) => {
+  kkphimTracker.cancelAll(beforeEpoch);
+  cancelAllSecondaryRequests(beforeEpoch);
 };
 
 const normalizePosterUrl = (url = "") => {
@@ -312,6 +291,76 @@ const mergeListResults = (kkResult = [], secResult = [], page = 1, isSearch = fa
   return attachPagination(combinedItems, pagination);
 };
 
+/**
+ * Run KKphim and Secondary list fetchers in parallel without letting a throttled
+ * secondary API stall the UI once KKphim already responded with items.
+ */
+const runWithSecondaryGrace = async (
+  kkPromise,
+  createSecPromise,
+  { page = 1, isSearch = false, graceMs = 500, signal: externalSignal } = {}
+) => {
+  const secController = new AbortController();
+  const untrackSec = trackSecondaryController(secController);
+  const onExternalAbort = () => secController.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      secController.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const secPromise = createSecPromise(secController.signal).catch(() => []);
+
+  let secSettled = false;
+  let secValue = [];
+  const secTracked = secPromise.then((res) => {
+    secSettled = true;
+    secValue = Array.isArray(res) ? res : [];
+    return secValue;
+  });
+
+  let kkList = [];
+  try {
+    const res = await kkPromise;
+    kkList = Array.isArray(res) ? res : [];
+  } catch (err) {
+    if (isRequestCanceled(err)) {
+      secController.abort();
+      untrackSec();
+      throw err;
+    }
+    kkList = [];
+  }
+
+  if (!secSettled) {
+    if (kkList.length > 0) {
+      let timerId = null;
+      try {
+        await Promise.race([
+          secTracked,
+          new Promise((resolve) => {
+            timerId = setTimeout(resolve, graceMs);
+          }),
+        ]);
+      } finally {
+        if (timerId) clearTimeout(timerId);
+      }
+      if (!secSettled) {
+        secController.abort();
+      }
+    } else {
+      await secTracked;
+    }
+  }
+
+  if (externalSignal) {
+    externalSignal.removeEventListener("abort", onExternalAbort);
+  }
+  untrackSec();
+  return mergeListResults(kkList, secValue, page, isSearch);
+};
+
 const SECONDARY_LIST_MAP = {
   "/danh-sach/phim-moi-cap-nhat": getSecondaryLatest,
   "/danh-sach/phim-bo": getSecondarySeries,
@@ -328,22 +377,18 @@ const fetchList = async (path, page = 1, extraParams = {}) => {
   const secFetcher = SECONDARY_LIST_MAP[path];
 
   if (secFetcher) {
-    const [kkRes, secRes] = await Promise.allSettled([
-      kkphim.get(path, config).then((res) => {
-        const items = res?.data?.data?.items || res?.data?.items || [];
-        const pagination = extractPagination(res.data, items.length, page);
-        const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
-        return attachPagination(filtered, pagination);
-      }),
-      secFetcher(page, extraParams).catch(() => []),
-    ]);
+    const kkPromise = kkphim.get(path, config).then((res) => {
+      const items = res?.data?.data?.items || res?.data?.items || [];
+      const pagination = extractPagination(res.data, items.length, page);
+      const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
+      return attachPagination(filtered, pagination);
+    });
 
-    const kkList =
-      kkRes.status === "fulfilled" && Array.isArray(kkRes.value) ? kkRes.value : [];
-    const secList =
-      secRes.status === "fulfilled" && Array.isArray(secRes.value) ? secRes.value : [];
-
-    return mergeListResults(kkList, secList, page);
+    return runWithSecondaryGrace(
+      kkPromise,
+      (signal) => secFetcher(page, extraParams, { signal }),
+      { page, isSearch: false, graceMs: 500 }
+    );
   }
 
   const { data } = await kkphim.get(path, config);
@@ -415,70 +460,63 @@ export const getKKphimDetail = async (slug, options = {}) => {
   };
 };
 
-export const searchKKphim = async (keyword, page = 1, limit = 24) => {
+export const searchKKphim = async (keyword, page = 1, limit = 24, options = {}) => {
   const cleanKeyword = (keyword || "").toString().trim();
   if (!cleanKeyword) return attachPagination([], extractPagination(null, 0, page));
 
-  const [kkRes, secRes] = await Promise.allSettled([
-    kkphim
-      .get("/tim-kiem", {
-        params: { keyword: cleanKeyword, page, limit },
-      })
-      .then((res) => {
-        const items = res?.data?.data?.items || res?.data?.items || [];
-        const pagination = extractPagination(res.data, items.length, page);
-        const filtered = filterAdultMovies(items.map(normalizeKKphimMovie));
-        return attachPagination(filtered, pagination);
-      }),
-    searchSecondaryApi(cleanKeyword, page).catch(() => []),
-  ]);
+  const kkPromise = kkphim
+    .get("/tim-kiem", {
+      params: { keyword: cleanKeyword, page, limit },
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    .then((res) => {
+      const items = res?.data?.data?.items || res?.data?.items || [];
+      const pagination = extractPagination(res.data, items.length, page);
+      const filtered = filterAdultMovies(items.map(normalizeKKphimMovie));
+      return attachPagination(filtered, pagination);
+    });
 
-  const kkList =
-    kkRes.status === "fulfilled" && Array.isArray(kkRes.value) ? kkRes.value : [];
-  const secList =
-    secRes.status === "fulfilled" && Array.isArray(secRes.value) ? secRes.value : [];
-
-  return mergeListResults(kkList, secList, page, true);
+  return runWithSecondaryGrace(
+    kkPromise,
+    (signal) => searchSecondaryApi(cleanKeyword, page, { signal }),
+    { page, isSearch: true, graceMs: 2500, signal: options.signal }
+  );
 };
 
 export const getKKphimByYear = async (year, page = 1) => {
-  const [kkRes, secRes] = await Promise.allSettled([
-    Promise.all([
-      kkphim
-        .get("/danh-sach/phim-le", { params: { year, page } })
-        .catch(() => ({ data: null })),
-      kkphim
-        .get("/danh-sach/phim-bo", { params: { year, page } })
-        .catch(() => ({ data: null })),
-    ]).then(([le, bo]) => {
-      const items = [
-        ...(le?.data?.data?.items || le?.data?.items || []),
-        ...(bo?.data?.data?.items || bo?.data?.items || []),
-      ];
-      const leTotalPages = Number(le?.data?.data?.params?.pagination?.totalPages) || 0;
-      const boTotalPages = Number(bo?.data?.data?.params?.pagination?.totalPages) || 0;
-      const totalPages = Math.max(1, leTotalPages, boTotalPages);
-      const totalItems =
-        (Number(le?.data?.data?.params?.pagination?.totalItems) || 0) +
-        (Number(bo?.data?.data?.params?.pagination?.totalItems) || 0);
-      const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
-      return attachPagination(filtered, {
-        totalPages,
-        totalItems,
-        currentPage: page,
-        totalItemsPerPage: 24,
-        hasNext: totalPages > page,
-      });
-    }),
-    getSecondaryByYear(year, page).catch(() => []),
-  ]);
+  const kkPromise = Promise.all([
+    kkphim
+      .get("/danh-sach/phim-le", { params: { year, page } })
+      .catch(() => ({ data: null })),
+    kkphim
+      .get("/danh-sach/phim-bo", { params: { year, page } })
+      .catch(() => ({ data: null })),
+  ]).then(([le, bo]) => {
+    const items = [
+      ...(le?.data?.data?.items || le?.data?.items || []),
+      ...(bo?.data?.data?.items || bo?.data?.items || []),
+    ];
+    const leTotalPages = Number(le?.data?.data?.params?.pagination?.totalPages) || 0;
+    const boTotalPages = Number(bo?.data?.data?.params?.pagination?.totalPages) || 0;
+    const totalPages = Math.max(1, leTotalPages, boTotalPages);
+    const totalItems =
+      (Number(le?.data?.data?.params?.pagination?.totalItems) || 0) +
+      (Number(bo?.data?.data?.params?.pagination?.totalItems) || 0);
+    const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
+    return attachPagination(filtered, {
+      totalPages,
+      totalItems,
+      currentPage: page,
+      totalItemsPerPage: 24,
+      hasNext: totalPages > page,
+    });
+  });
 
-  const kkList =
-    kkRes.status === "fulfilled" && Array.isArray(kkRes.value) ? kkRes.value : [];
-  const secList =
-    secRes.status === "fulfilled" && Array.isArray(secRes.value) ? secRes.value : [];
-
-  return mergeListResults(kkList, secList, page);
+  return runWithSecondaryGrace(
+    kkPromise,
+    (signal) => getSecondaryByYear(year, page, { signal }),
+    { page, isSearch: false, graceMs: 500 }
+  );
 };
 
 const KNOWN_COUNTRIES = new Set([
@@ -518,26 +556,22 @@ export const getKKphimByCategory = async (slug, page = 1, extraParams = {}) => {
     return [];
   }
   try {
-    const [kkRes, secRes] = await Promise.allSettled([
-      kkphim
-        .get(`/the-loai/${slug}`, {
-          params: { page, ...extraParams },
-        })
-        .then((res) => {
-          const items = res?.data?.data?.items || res?.data?.items || [];
-          const pagination = extractPagination(res.data, items.length, page);
-          const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
-          return attachPagination(filtered, pagination);
-        }),
-      getSecondaryByCategory(slug, page, extraParams).catch(() => []),
-    ]);
+    const kkPromise = kkphim
+      .get(`/the-loai/${slug}`, {
+        params: { page, ...extraParams },
+      })
+      .then((res) => {
+        const items = res?.data?.data?.items || res?.data?.items || [];
+        const pagination = extractPagination(res.data, items.length, page);
+        const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
+        return attachPagination(filtered, pagination);
+      });
 
-    const kkList =
-      kkRes.status === "fulfilled" && Array.isArray(kkRes.value) ? kkRes.value : [];
-    const secList =
-      secRes.status === "fulfilled" && Array.isArray(secRes.value) ? secRes.value : [];
-
-    return mergeListResults(kkList, secList, page);
+    return await runWithSecondaryGrace(
+      kkPromise,
+      (signal) => getSecondaryByCategory(slug, page, extraParams, { signal }),
+      { page, isSearch: false, graceMs: 500 }
+    );
   } catch (error) {
     if (error?.response?.status === 404) return [];
     throw error;
@@ -553,70 +587,72 @@ export const getKKphimByCountry = async (slug, page = 1, extraParams = {}) => {
     return [];
   }
   try {
-    const [kkRes, secRes] = await Promise.allSettled([
-      kkphim
-        .get(`/quoc-gia/${slug}`, {
-          params: { page, ...extraParams },
-        })
-        .then((res) => {
-          const items = res?.data?.data?.items || res?.data?.items || [];
-          const pagination = extractPagination(res.data, items.length, page);
-          const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
-          return attachPagination(filtered, pagination);
-        }),
-      getSecondaryByCountry(slug, page, extraParams).catch(() => []),
-    ]);
+    const kkPromise = kkphim
+      .get(`/quoc-gia/${slug}`, {
+        params: { page, ...extraParams },
+      })
+      .then((res) => {
+        const items = res?.data?.data?.items || res?.data?.items || [];
+        const pagination = extractPagination(res.data, items.length, page);
+        const filtered = filterAdultMovies(uniqueBySlug(items).map(normalizeKKphimMovie));
+        return attachPagination(filtered, pagination);
+      });
 
-    const kkList =
-      kkRes.status === "fulfilled" && Array.isArray(kkRes.value) ? kkRes.value : [];
-    const secList =
-      secRes.status === "fulfilled" && Array.isArray(secRes.value) ? secRes.value : [];
-
-    return mergeListResults(kkList, secList, page);
+    return await runWithSecondaryGrace(
+      kkPromise,
+      (signal) => getSecondaryByCountry(slug, page, extraParams, { signal }),
+      { page, isSearch: false, graceMs: 500 }
+    );
   } catch (error) {
     if (error?.response?.status === 404) return [];
     throw error;
   }
 };
 
+const getApiOrigin = () =>
+  (import.meta.env.VITE_KKPHIM_API_BASE || "https://phimapi.com").replace(/\/$/, "");
+
 export const getKKphimGenres = async () => {
   try {
-    const base = import.meta.env.VITE_KKPHIM_API_BASE || "https://phimapi.com";
-    const { data } = await axios.get(`${base}/the-loai`);
+    const { data } = await kkphim.get("/the-loai", { baseURL: getApiOrigin() });
     const items = data?.data?.items || data?.items || [];
     items.forEach((item) => {
       if (item?.slug) KNOWN_CATEGORIES.add(item.slug.toLowerCase().trim());
     });
     return items.filter((item) => !isForbiddenGenre(item));
   } catch (error) {
-    console.error("getKKphimGenres failed:", error);
+    if (!isRequestCanceled(error)) {
+      console.error("getKKphimGenres failed:", error);
+    }
     return [];
   }
 };
 
 export const getKKphimCountries = async () => {
   try {
-    const base = import.meta.env.VITE_KKPHIM_API_BASE || "https://phimapi.com";
-    const { data } = await axios.get(`${base}/quoc-gia`);
+    const { data } = await kkphim.get("/quoc-gia", { baseURL: getApiOrigin() });
     const items = data?.data?.items || data?.items || [];
     items.forEach((item) => {
       if (item?.slug) KNOWN_COUNTRIES.add(item.slug.toLowerCase().trim());
     });
     return items;
   } catch (error) {
-    console.error("getKKphimCountries failed:", error);
+    if (!isRequestCanceled(error)) {
+      console.error("getKKphimCountries failed:", error);
+    }
     return [];
   }
 };
 
-export const getKKphimYears = async () => {     
+export const getKKphimYears = async () => {
   try {
-    const base = import.meta.env.VITE_KKPHIM_API_BASE || "https://phimapi.com";
-    const { data } = await axios.get(`${base}/nam-phat-hanh`);
+    const { data } = await kkphim.get("/nam-phat-hanh", { baseURL: getApiOrigin() });
     const items = data?.data?.items || data?.items || [];
     return items.map((item) => String(item.year || item)).filter(Boolean);
   } catch (error) {
-    console.error("getKKphimYears failed:", error);
+    if (!isRequestCanceled(error)) {
+      console.error("getKKphimYears failed:", error);
+    }
     return [];
   }
 };

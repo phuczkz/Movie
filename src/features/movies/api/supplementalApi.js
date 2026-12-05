@@ -1,4 +1,5 @@
 import axios from "axios";
+import { createRequestTracker, isRequestCanceled } from "@/api/client";
 import { filterAdultMovies, isAdultMovie, isForbiddenGenre } from "@/utils/filter";
 import { normalizeImageUrl } from "@/utils/image-helper";
 
@@ -32,7 +33,7 @@ const stripDiacritics = (text = "") =>
   text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
 // ── Request cancellation system ─────────────────────────────────────────────
-const _secondaryControllers = new Set();
+const secondaryTracker = createRequestTracker();
 
 // ── Axios instance ───────────────────────────────────────────────────────────
 const secondaryClient = axios.create({
@@ -40,40 +41,39 @@ const secondaryClient = axios.create({
   timeout: 8000,
 });
 
-secondaryClient.interceptors.request.use((config) => {
-  if (!config.signal) {
-    const controller = new AbortController();
-    config.signal = controller.signal;
-    config._abortController = controller;
-    _secondaryControllers.add(controller);
-  }
-  return config;
-});
+secondaryTracker.attachInterceptors(secondaryClient, () => null);
 
-secondaryClient.interceptors.response.use(
-  (response) => {
-    if (response.config?._abortController) {
-      _secondaryControllers.delete(response.config._abortController);
-    }
-    return response;
-  },
-  (error) => {
-    if (error.config?._abortController) {
-      _secondaryControllers.delete(error.config._abortController);
-    }
-    return Promise.reject(error);
-  }
-);
+export const trackSecondaryController = secondaryTracker.trackController;
 
-export const cancelAllSecondaryRequests = () => {
-  _secondaryControllers.forEach((controller) => {
-    try {
-      controller.abort();
-    } catch {
-      /* ignore */
-    }
-  });
-  _secondaryControllers.clear();
+export const cancelAllSecondaryRequests = (beforeEpoch) => {
+  secondaryTracker.cancelAll(beforeEpoch);
+};
+
+// Short-lived negative cache (5 min, max 200 entries) so missing slugs/titles
+// on NguonC are not re-queried repeatedly on hover/Hero/detail switches.
+const MISS_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_MISS_CACHE = 200;
+const secondaryMissCache = new Map(); // key -> expiresAt
+
+const isKnownMiss = (key) => {
+  const expiresAt = secondaryMissCache.get(key);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    secondaryMissCache.delete(key);
+    return false;
+  }
+  return true;
+};
+
+const markKnownMiss = (key) => {
+  if (!key) return;
+  if (secondaryMissCache.has(key)) {
+    secondaryMissCache.delete(key);
+  } else if (secondaryMissCache.size >= MAX_MISS_CACHE) {
+    const oldestKey = secondaryMissCache.keys().next().value;
+    if (oldestKey !== undefined) secondaryMissCache.delete(oldestKey);
+  }
+  secondaryMissCache.set(key, Date.now() + MISS_CACHE_TTL_MS);
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -265,14 +265,18 @@ const uniqueBySlug = (items = []) => {
 
 // ── Public List Functions ───────────────────────────────────────────────────
 
-export const fetchSecondaryList = async (path, page = 1, extraParams = {}) => {
+export const fetchSecondaryList = async (path, page = 1, extraParams = {}, options = {}) => {
   if (!SECONDARY_API_BASE || (extraParams.category && isForbiddenGenre(extraParams.category))) {
     return attachSecondaryPagination([], extractSecondaryPagination(null, 0, page));
   }
   try {
-    const { data } = await secondaryClient.get(path, {
+    const config = {
       params: { page, ...extraParams },
-    });
+    };
+    if (options.signal) config.signal = options.signal;
+    if (options.timeout) config.timeout = options.timeout;
+
+    const { data } = await secondaryClient.get(path, config);
     const items = data?.items || data?.data?.items || [];
     const pagination = extractSecondaryPagination(data, items.length, page);
     const filtered = filterAdultMovies(
@@ -284,9 +288,7 @@ export const fetchSecondaryList = async (path, page = 1, extraParams = {}) => {
   } catch (error) {
     if (
       error?.response?.status !== 404 &&
-      error?.code !== "ERR_CANCELED" &&
-      error?.name !== "CanceledError" &&
-      error?.name !== "AbortError"
+      !isRequestCanceled(error)
     ) {
       console.warn(`[secondaryApi] ${path} failed:`, error?.message);
     }
@@ -294,51 +296,59 @@ export const fetchSecondaryList = async (path, page = 1, extraParams = {}) => {
   }
 };
 
-export const getSecondaryLatest = (page = 1, extraParams = {}) =>
-  fetchSecondaryList("/films/phim-moi-cap-nhat", page, extraParams);
+export const getSecondaryLatest = (page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList("/films/phim-moi-cap-nhat", page, extraParams, options);
 
-export const getSecondarySeries = (page = 1, extraParams = {}) =>
-  fetchSecondaryList("/films/danh-sach/phim-bo", page, extraParams);
+export const getSecondarySeries = (page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList("/films/danh-sach/phim-bo", page, extraParams, options);
 
-export const getSecondarySingle = (page = 1, extraParams = {}) =>
-  fetchSecondaryList("/films/danh-sach/phim-le", page, extraParams);
+export const getSecondarySingle = (page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList("/films/danh-sach/phim-le", page, extraParams, options);
 
-export const getSecondaryDangChieu = (page = 1, extraParams = {}) =>
-  fetchSecondaryList("/films/danh-sach/phim-dang-chieu", page, extraParams);
+export const getSecondaryDangChieu = (page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList("/films/danh-sach/phim-dang-chieu", page, extraParams, options);
 
-export const getSecondaryHoatHinh = (page = 1, extraParams = {}) =>
-  fetchSecondaryList("/films/danh-sach/hoat-hinh", page, extraParams);
+export const getSecondaryHoatHinh = (page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList("/films/danh-sach/hoat-hinh", page, extraParams, options);
 
-export const getSecondaryByCategory = async (slug, page = 1, extraParams = {}) => {
+export const getSecondaryByCategory = async (slug, page = 1, extraParams = {}, options = {}) => {
   if (!slug || isForbiddenGenre(slug)) {
     return attachSecondaryPagination([], extractSecondaryPagination(null, 0, page));
   }
-  const primaryRes = await fetchSecondaryList(`/films/the-loai/${slug}`, page, extraParams);
+  const primaryRes = await fetchSecondaryList(`/films/the-loai/${slug}`, page, extraParams, options);
   if (primaryRes.length > 0 || (primaryRes.totalItems && primaryRes.totalItems > 0)) {
     return primaryRes;
   }
-  return fetchSecondaryList(`/films/danh-sach/${slug}`, page, extraParams);
+  if (options.signal?.aborted) {
+    return attachSecondaryPagination([], extractSecondaryPagination(null, 0, page));
+  }
+  return fetchSecondaryList(`/films/danh-sach/${slug}`, page, extraParams, options);
 };
 
-export const getSecondaryByCountry = (slug, page = 1, extraParams = {}) =>
-  fetchSecondaryList(`/films/quoc-gia/${slug}`, page, extraParams);
+export const getSecondaryByCountry = (slug, page = 1, extraParams = {}, options = {}) =>
+  fetchSecondaryList(`/films/quoc-gia/${slug}`, page, extraParams, options);
 
-export const getSecondaryByYear = (year, page = 1) =>
-  fetchSecondaryList(`/films/nam-phat-hanh/${year}`, page);
+export const getSecondaryByYear = (year, page = 1, options = {}) =>
+  fetchSecondaryList(`/films/nam-phat-hanh/${year}`, page, {}, options);
 
 /**
  * Search the secondary API by keyword and return normalized items with pagination.
  * @param {string} keyword
  * @param {number} [page=1]
+ * @param {object} [options]
  * @returns {Promise<Array>}
  */
-export const searchSecondaryApi = async (keyword, page = 1) => {
+export const searchSecondaryApi = async (keyword, page = 1, options = {}) => {
   const cleanKeyword = (keyword || "").toString().trim();
   if (!cleanKeyword || !SECONDARY_API_BASE) return attachSecondaryPagination([], extractSecondaryPagination(null, 0, page));
   try {
-    const { data } = await secondaryClient.get("/films/search", {
+    const config = {
       params: { keyword: cleanKeyword, page },
-    });
+    };
+    if (options.signal) config.signal = options.signal;
+    if (options.timeout) config.timeout = options.timeout;
+
+    const { data } = await secondaryClient.get("/films/search", config);
     const items = data?.items || data?.data?.items || [];
     const pagination = extractSecondaryPagination(data, items.length, page);
     const filtered = filterAdultMovies(
@@ -359,29 +369,43 @@ export const searchSecondaryApi = async (keyword, page = 1) => {
  * @param {string} slug – movie slug
  * @param {object} [options]
  * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeout]
  * @returns {Promise<{ movie: object|null, episodes: Array } | null>}
  */
 export const getSecondaryDetail = async (slug, options = {}) => {
   if (!slug || !SECONDARY_API_BASE) return null;
-  try {
-    const response = await secondaryClient.get(`/film/${slug}`, {
-      signal: options.signal,
-      validateStatus: (status) => (status >= 200 && status < 300) || status === 404,
-    });
+  const missKey = `detail:${slug}`;
+  if (isKnownMiss(missKey)) return null;
 
-    if (response?.status === 404) return null;
+  try {
+    const config = {
+      validateStatus: (status) => (status >= 200 && status < 300) || status === 404,
+    };
+    if (options.signal) config.signal = options.signal;
+    if (options.timeout) config.timeout = options.timeout;
+
+    const response = await secondaryClient.get(`/film/${slug}`, config);
+
+    if (response?.status === 404) {
+      markKnownMiss(missKey);
+      return null;
+    }
     const data = response?.data;
 
     const movieData = data?.movie || data?.data?.movie || data?.data || data;
     const rawEpisodes = movieData?.episodes || data?.episodes || [];
 
     const movie = movieData ? normalizeSecondaryMovie(movieData) : null;
-    if (movie && isAdultMovie(movie)) {
+    if (!movie || !movie.name) {
+      markKnownMiss(missKey);
+      return null;
+    }
+    if (isAdultMovie(movie)) {
       return { movie: null, episodes: [] };
     }
 
     if (!Array.isArray(rawEpisodes) || !rawEpisodes.length) {
-      return movie ? { movie, episodes: [] } : null;
+      return { movie, episodes: [] };
     }
 
     const episodes = rawEpisodes.flatMap((server) => {
@@ -447,37 +471,66 @@ export const getSecondaryDetail = async (slug, options = {}) => {
 /**
  * Attempt to resolve secondary API episodes for a given movie.
  * Strategy:
- *   1. Try the primary slug directly.
- *   2. Fall back to a keyword search using movieName or originName.
+ *   1. Try the primary slug directly (unless `options.skipDirect` is true).
+ *   2. Fall back to parallel keyword searches using movieName and originName.
  *
  * @param {string} primarySlug
  * @param {string} [movieName]
  * @param {string} [originName]
  * @param {number|string} [year]
+ * @param {object} [options]
  * @returns {Promise<{ movie?: object, episodes: Array } | null>}
  */
 export const getSecondaryEpisodes = async (
   primarySlug,
   movieName,
   originName,
-  year
+  year,
+  options = {}
 ) => {
   if (!primarySlug) return null;
+  const epMissKey = `episodes:${primarySlug}`;
+  if (isKnownMiss(epMissKey)) return null;
+
+  const { signal, skipDirect = false, timeout } = options;
 
   // 1. Try with the exact same slug
-  const direct = await getSecondaryDetail(primarySlug);
-  if (direct && direct.episodes?.length) return direct;
+  if (!skipDirect) {
+    const direct = await getSecondaryDetail(primarySlug, { signal, timeout });
+    if (direct && direct.episodes?.length) return direct;
+    if (signal?.aborted) return null;
+  }
 
-  // 2. Search by name
-  const queries = [movieName, originName].filter(Boolean);
-  for (const q of queries) {
-    const hits = await searchSecondaryApi(q);
-    if (!hits?.length) continue;
+  // 2. Search by name in parallel (deduplicating identical names)
+  const queries = [];
+  const seenQ = new Set();
+  for (const rawQ of [movieName, originName]) {
+    const q = (rawQ || "").toString().trim();
+    const key = q.toLowerCase();
+    if (q && !seenQ.has(key)) {
+      seenQ.add(key);
+      queries.push(q);
+    }
+  }
 
-    const normalized = (t) => (t || "").toLowerCase().trim();
-    const namesToMatch = [movieName, originName].map(normalized).filter(Boolean);
+  if (!queries.length) {
+    markKnownMiss(epMissKey);
+    return null;
+  }
 
-    const best = hits.find((m) => {
+  const normalized = (t) => (t || "").toLowerCase().trim();
+  const namesToMatch = [movieName, originName].map(normalized).filter(Boolean);
+
+  const searchResults = await Promise.allSettled(
+    queries.map((q) => searchSecondaryApi(q, 1, { signal, timeout }))
+  );
+
+  if (signal?.aborted) return null;
+
+  for (const res of searchResults) {
+    if (res.status !== "fulfilled" || !res.value?.length) continue;
+
+    const best = res.value.find((m) => {
       const nameHit =
         namesToMatch.includes(normalized(m.name)) ||
         namesToMatch.includes(normalized(m.origin_name)) ||
@@ -489,11 +542,15 @@ export const getSecondaryEpisodes = async (
     });
 
     if (best?.slug) {
-      const result = await getSecondaryDetail(best.slug);
+      const result = await getSecondaryDetail(best.slug, { signal, timeout });
       if (result?.episodes?.length) return result;
+      if (signal?.aborted) return null;
     }
   }
 
+  if (!signal?.aborted) {
+    markKnownMiss(epMissKey);
+  }
   return null;
 };
 

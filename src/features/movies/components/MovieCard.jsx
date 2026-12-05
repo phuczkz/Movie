@@ -627,18 +627,21 @@ const MovieCard = ({ movie, priority = false, suppressHover = false, showBadges 
     setLoaded(true);
   }, []);
 
-  const { posterSrc, handlePosterError } = usePosterFallback(
+  const { posterSrc, handlePosterError, handlePosterLoad: handleFallbackLoad } = usePosterFallback(
     effectiveMovie,
     posterWidth,
     posterQuality,
     fallbackPoster,
-    onImageFallbackExhausted
+    onImageFallbackExhausted,
+    "poster",
+    { enabled: priority || isInView, priority }
   );
 
   const handlePosterLoad = useCallback(() => {
     if (posterSrc) loadedPosterCache.add(posterSrc);
+    handleFallbackLoad();
     setLoaded(true);
-  }, [posterSrc]);
+  }, [posterSrc, handleFallbackLoad]);
 
   // Kiểm tra ảnh đã có trong bộ nhớ tạm session hoặc cache trình duyệt chưa
   const isCached = Boolean(posterSrc && loadedPosterCache.has(posterSrc));

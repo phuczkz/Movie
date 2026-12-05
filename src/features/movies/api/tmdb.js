@@ -1,4 +1,5 @@
 import axios from "axios";
+import { createRequestTracker, isRequestCanceled } from "@/api/client";
 import { filterAdultMovies, isAdultMovie } from '@/utils/filter';
 import { parseSeasonInfo } from '@/utils/episodes';
 
@@ -10,22 +11,25 @@ const profileBase = import.meta.env.VITE_TMDB_PROFILE_BASE;
 
 const placeholder = "https://placehold.co/600x900/0f172a/94a3b8?text=No+Image";
 
+const tmdbTracker = createRequestTracker();
+
 const tmdb = axios.create({
   baseURL,
-  timeout: 10000,
+  timeout: 8000,
 });
 
-tmdb.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    const message =
-      error?.response?.data?.status_message ||
-      error?.response?.data?.message ||
-      error.message ||
-      "TMDB request failed";
-    return Promise.reject(new Error(message));
-  }
+tmdbTracker.attachInterceptors(
+  tmdb,
+  (error) =>
+    error?.response?.data?.status_message ||
+    error?.response?.data?.message ||
+    error.message ||
+    "TMDB request failed"
 );
+
+export const cancelAllTmdbRequests = (beforeEpoch) => {
+  tmdbTracker.cancelAll(beforeEpoch);
+};
 
 const buildImage = (path, base) => {
   if (!path) return placeholder;
@@ -282,9 +286,20 @@ const calculateTitleMatch = (query, candidate) => {
   return best;
 };
 
-// In-memory cache và khử trùng lặp request tìm kiếm TMDB đang thực hiện
+// In-memory cache (bounded) và khử trùng lặp request tìm kiếm TMDB đang thực hiện
+const MAX_SEARCH_CACHE = 300;
 const searchCache = new Map();
 const inFlightSearches = new Map();
+
+const setSearchCache = (key, value) => {
+  if (searchCache.has(key)) {
+    searchCache.delete(key);
+  } else if (searchCache.size >= MAX_SEARCH_CACHE) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey !== undefined) searchCache.delete(oldestKey);
+  }
+  searchCache.set(key, value);
+};
 
 /**
  * Search TMDB for a movie/TV show, with optional context for disambiguation.
@@ -293,8 +308,10 @@ const inFlightSearches = new Map();
  * @param {object} [context] - Additional context for scoring
  * @param {string} [context.countrySlug] - KKphim country slug (e.g. "thai-lan")
  * @param {string} [context.type] - KKphim movie type (e.g. "series", "single")
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
  */
-export const searchTmdbMovie = async (query, year, context = {}) => {
+export const searchTmdbMovie = async (query, year, context = {}, options = {}) => {
   if (!query) return null;
 
   const cacheKey = `${query.toString().trim().toLowerCase()}_${year || ""}_${context.countrySlug || ""}_${context.type || ""}`;
@@ -309,6 +326,7 @@ export const searchTmdbMovie = async (query, year, context = {}) => {
     try {
       const { data } = await tmdb.get("search/multi", {
         params: { query, year },
+        signal: options.signal,
       });
     const results = data?.results || [];
     // Only consider movie/tv results that have a backdrop or poster
@@ -318,7 +336,10 @@ export const searchTmdbMovie = async (query, year, context = {}) => {
         (r.poster_path || r.backdrop_path)
     );
 
-    if (!candidates.length) return null;
+    if (!candidates.length) {
+      setSearchCache(cacheKey, null);
+      return null;
+    }
 
     const { countrySlug, type } = context;
     const expectedLang = countrySlug ? COUNTRY_SLUG_TO_LANG[countrySlug] : null;
@@ -378,9 +399,12 @@ export const searchTmdbMovie = async (query, year, context = {}) => {
       }
     }
 
-      searchCache.set(cacheKey, bestCandidate);
+      setSearchCache(cacheKey, bestCandidate);
       return bestCandidate;
     } catch (error) {
+      if (isRequestCanceled(error)) {
+        throw error;
+      }
       console.warn("[tmdb] search failed", error.message);
       return null;
     } finally {
@@ -597,8 +621,9 @@ const pickBestLogo = (logos = []) => {
  * @param {number|string} year - Release year
  * @param {object} [context] - { countrySlug, type, tmdbId, tmdbType } for disambiguation and direct ID lookup
  */
-export const getTmdbLogo = async (name, originName, year, context = {}) => {
+export const getTmdbLogo = async (name, originName, year, context = {}, options = {}) => {
   const { tmdbId, tmdbType, type } = context;
+  const reqConfig = options.signal ? { signal: options.signal } : {};
 
   // 1. Direct lookup by TMDB ID if available from the movie source
   if (tmdbId) {
@@ -607,11 +632,14 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
       let res = null;
       try {
         res = await tmdb.get(`${preferredType}/${tmdbId}/images`, {
+          ...reqConfig,
           params: { include_image_language: "vi,en,null" },
         });
-      } catch {
+      } catch (err) {
+        if (isRequestCanceled(err)) throw err;
         const altType = preferredType === "tv" ? "movie" : "tv";
         res = await tmdb.get(`${altType}/${tmdbId}/images`, {
+          ...reqConfig,
           params: { include_image_language: "vi,en,null" },
         });
       }
@@ -625,6 +653,7 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
         };
       }
     } catch (error) {
+      if (isRequestCanceled(error)) throw error;
       console.warn(`[tmdb] direct logo lookup for id ${tmdbId} failed`, error.message);
     }
   }
@@ -653,8 +682,9 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
       : [cleanName, ...originCandidates].filter(Boolean);
 
     for (const q of queriesToTry) {
-      match = await searchTmdbMovie(q, year, context);
-      if (!match) match = await searchTmdbMovie(q, undefined, context);
+      if (options.signal?.aborted) throw new axios.CanceledError("Aborted");
+      match = await searchTmdbMovie(q, year, context, options);
+      if (!match) match = await searchTmdbMovie(q, undefined, context, options);
       if (match) break;
     }
 
@@ -664,6 +694,7 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
     const id = match.id;
 
     const { data } = await tmdb.get(`${mediaType}/${id}/images`, {
+      ...reqConfig,
       params: { include_image_language: "vi,en,null" },
     });
 
@@ -676,6 +707,7 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
       lang: pick.iso_639_1 || "other",
     };
   } catch (error) {
+    if (isRequestCanceled(error)) throw error;
     console.warn("[tmdb] logo fetch failed", error.message);
     return null;
   }
@@ -689,8 +721,9 @@ export const getTmdbLogo = async (name, originName, year, context = {}) => {
  * @param {number|string} year - Release year
  * @param {object} [context] - { countrySlug, type, tmdbId, tmdbType } for disambiguation and direct ID lookup
  */
-export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
+export const getTmdbBackdrop = async (name, originName, year, context = {}, options = {}) => {
   const { tmdbId, tmdbType, type } = context;
+  const reqConfig = options.signal ? { signal: options.signal } : {};
 
   // 1. Direct lookup by TMDB ID if available from the movie source
   if (tmdbId) {
@@ -698,11 +731,12 @@ export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
       const preferredType = tmdbType || mapMovieType(type) || "tv";
       let backdropPath = null;
       try {
-        const res = await tmdb.get(`${preferredType}/${tmdbId}`);
+        const res = await tmdb.get(`${preferredType}/${tmdbId}`, reqConfig);
         backdropPath = res?.data?.backdrop_path || null;
-      } catch {
+      } catch (err) {
+        if (isRequestCanceled(err)) throw err;
         const altType = preferredType === "tv" ? "movie" : "tv";
-        const altRes = await tmdb.get(`${altType}/${tmdbId}`);
+        const altRes = await tmdb.get(`${altType}/${tmdbId}`, reqConfig);
         backdropPath = altRes?.data?.backdrop_path || null;
       }
 
@@ -710,6 +744,7 @@ export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
         return `https://image.tmdb.org/t/p/original${backdropPath}`;
       }
     } catch (error) {
+      if (isRequestCanceled(error)) throw error;
       console.warn(`[tmdb] direct backdrop lookup for id ${tmdbId} failed`, error.message);
     }
   }
@@ -736,8 +771,9 @@ export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
       : [cleanName, ...originCandidates].filter(Boolean);
 
     for (const q of queriesToTry) {
-      match = await searchTmdbMovie(q, year, context);
-      if (!match) match = await searchTmdbMovie(q, undefined, context);
+      if (options.signal?.aborted) throw new axios.CanceledError("Aborted");
+      match = await searchTmdbMovie(q, year, context, options);
+      if (!match) match = await searchTmdbMovie(q, undefined, context, options);
       if (match) break;
     }
 
@@ -745,6 +781,7 @@ export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
 
     return `https://image.tmdb.org/t/p/original${match.backdrop_path}`;
   } catch (error) {
+    if (isRequestCanceled(error)) throw error;
     console.warn("[tmdb] backdrop fetch failed", error.message);
     return null;
   }
@@ -754,8 +791,9 @@ export const getTmdbBackdrop = async (name, originName, year, context = {}) => {
  * Lấy đồng thời cả Logo và Backdrop cho Hero carousel trong 1 lần tìm kiếm duy nhất,
  * tránh việc gọi 2 hàm getTmdbLogo và getTmdbBackdrop tìm kiếm lặp lại cùng một phim.
  */
-export const getTmdbHeroAssets = async (name, originName, year, context = {}) => {
+export const getTmdbHeroAssets = async (name, originName, year, context = {}, options = {}) => {
   const { tmdbId, tmdbType, type } = context;
+  const reqConfig = options.signal ? { signal: options.signal } : {};
 
   // 1. Nếu có tmdbId trực tiếp
   if (tmdbId) {
@@ -764,11 +802,14 @@ export const getTmdbHeroAssets = async (name, originName, year, context = {}) =>
       let res = null;
       try {
         res = await tmdb.get(`${preferredType}/${tmdbId}`, {
+          ...reqConfig,
           params: { append_to_response: "images", include_image_language: "vi,en,null" },
         });
-      } catch {
+      } catch (err) {
+        if (isRequestCanceled(err)) throw err;
         const altType = preferredType === "tv" ? "movie" : "tv";
         res = await tmdb.get(`${altType}/${tmdbId}`, {
+          ...reqConfig,
           params: { append_to_response: "images", include_image_language: "vi,en,null" },
         });
       }
@@ -789,6 +830,7 @@ export const getTmdbHeroAssets = async (name, originName, year, context = {}) =>
         return { logo, backdrop };
       }
     } catch (e) {
+      if (isRequestCanceled(e)) throw e;
       console.warn(`[tmdb] direct hero assets lookup for id ${tmdbId} failed`, e.message);
     }
   }
@@ -812,8 +854,9 @@ export const getTmdbHeroAssets = async (name, originName, year, context = {}) =>
 
   let match = null;
   for (const q of queriesToTry) {
-    match = await searchTmdbMovie(q, year, context);
-    if (!match) match = await searchTmdbMovie(q, undefined, context);
+    if (options.signal?.aborted) throw new axios.CanceledError("Aborted");
+    match = await searchTmdbMovie(q, year, context, options);
+    if (!match) match = await searchTmdbMovie(q, undefined, context, options);
     if (match) break;
   }
 
@@ -829,6 +872,7 @@ export const getTmdbHeroAssets = async (name, originName, year, context = {}) =>
   let logo = null;
   try {
     const { data } = await tmdb.get(`${mediaType}/${id}/images`, {
+      ...reqConfig,
       params: { include_image_language: "vi,en,null" },
     });
     const logos = data?.logos || [];
@@ -840,6 +884,7 @@ export const getTmdbHeroAssets = async (name, originName, year, context = {}) =>
       };
     }
   } catch (err) {
+    if (isRequestCanceled(err)) throw err;
     console.warn("[tmdb] hero logo fetch failed", err.message);
   }
 
