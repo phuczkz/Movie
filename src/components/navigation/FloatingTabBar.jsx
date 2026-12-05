@@ -331,9 +331,9 @@ const FloatingTabBar = () => {
             pointer-events-auto
             min-w-0 max-w-[calc(100vw-66px)] min-[360px]:max-w-[calc(100vw-76px)] sm:max-w-[calc(100vw-88px)]
             flex items-center gap-0.5 min-[360px]:gap-1 p-1 min-[360px]:p-1.5
-            bg-[#12121f]/92 backdrop-blur-2xl
-            border border-white/10
-            shadow-[0_12px_40px_rgba(0,0,0,0.65),0_2px_8px_rgba(0,0,0,0.4)]
+            bg-white/[0.08] backdrop-blur-xl
+            border border-white/15
+            shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]
           "
         >
           {TABS.map((tab) => {
@@ -383,7 +383,7 @@ const FloatingTabBar = () => {
                         className={`absolute -top-0.5 -right-0.5 size-2 rounded-full ${
                           active
                             ? "bg-rose-400 ring-1 ring-white/60 shadow-[0_0_6px_rgba(251,113,133,0.85)]"
-                            : "bg-rose-500 ring-2 ring-[#12121f] shadow-[0_0_8px_rgba(244,63,94,0.9)]"
+                            : "bg-rose-500 ring-1 ring-white/40 shadow-[0_0_8px_rgba(244,63,94,0.9)]"
                         }`}
                       />
                     )}
@@ -435,13 +435,12 @@ const FloatingTabBar = () => {
             w-10 h-10 min-[360px]:w-11 min-[360px]:h-11 sm:w-12 sm:h-12 flex-shrink-0
             flex items-center justify-center
             rounded-full
-            bg-[#12121f]/92 backdrop-blur-2xl
+            backdrop-blur-xl
             border transition-all duration-200
-            shadow-[0_12px_40px_rgba(0,0,0,0.65),0_2px_8px_rgba(0,0,0,0.4)]
             focus:outline-none active:scale-90
             ${searchOpen
-              ? "border-white/30 text-white bg-white/10 shadow-[0_2px_16px_rgba(255,255,255,0.1),inset_0_1px_0_rgba(255,255,255,0.2)]"
-              : "border-white/10 text-white/70 hover:border-white/25 hover:text-white"
+              ? "border-white/30 text-white bg-white/[0.18] shadow-[0_2px_16px_rgba(255,255,255,0.1),inset_0_1px_0_rgba(255,255,255,0.28)]"
+              : "bg-white/[0.08] border-white/15 text-white/80 shadow-[inset_0_1px_0_rgba(255,255,255,0.18)] hover:border-white/25 hover:text-white"
             }
           `}
         >
