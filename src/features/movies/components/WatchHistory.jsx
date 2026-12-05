@@ -5,16 +5,8 @@ import { Play, Trash2 } from "lucide-react";
 import { db } from '@/firebase.config.js';
 import { useAuth } from '@/features/auth/context/AuthContext';
 import { useMovieDetail } from '@/features/movies/hooks/useMovieDetail.js';
-
-const formatTime = (secs) => {
-  if (!secs) return "0:00";
-  const s = Math.floor(secs);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
-  return `${m}:${String(sec).padStart(2, "0")}`;
-};
+import { formatTime } from '@/utils/time.js';
+import { buildWatchUrl, formatEpisodeBadge } from '@/utils/episodes.js';
 
 function WatchHistoryCard({ item, handleDelete, user, adminView = false }) {
   // Nếu dữ liệu cũ bị thiếu ảnh hoặc tên, tự fetch lại từ API
@@ -38,12 +30,11 @@ function WatchHistoryCard({ item, handleDelete, user, adminView = false }) {
     }
   }, [isMissingInfo, data, item.slug, user]);
 
-  const epLabel =
-    item.episodeName === "Full" || item.episodeName === "Tập Full" || (!item.episodeName)
-      ? "Tập Full"
-      : String(item.episodeName).toLowerCase().startsWith("tập")
-        ? item.episodeName
-        : `Tập ${item.episodeName}`;
+  const epLabel = formatEpisodeBadge(item.episodeName, "Tập Full");
+  const watchTo = buildWatchUrl(item.slug, {
+    episodeSlug: item.episodeSlug,
+    server: item.server,
+  });
 
   return (
     <div
@@ -106,7 +97,7 @@ function WatchHistoryCard({ item, handleDelete, user, adminView = false }) {
 
         {!adminView && (
           <Link
-            to={`/watch/${item.slug}${item.episodeSlug ? `?episode=${item.episodeSlug}` : ""}${item.server ? `&server=${item.server}` : ""}`}
+            to={watchTo}
             state={{ initialTime: item.currentTime }}
             className="flex items-center justify-center gap-1.5 rounded-lg sm:rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-emerald-950 shadow-md transition-all hover:bg-emerald-400 active:scale-95 w-full"
           >
@@ -123,8 +114,7 @@ export default function WatchHistory({ userId, adminView = false }) {
   const { user: currentUser } = useAuth();
   const uid = userId || currentUser?.uid;
 
-  const [history, setHistory] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [historyState, setHistoryState] = useState({ uid: null, items: [] });
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [showClearAllModal, setShowClearAllModal] = useState(false);
 
@@ -134,16 +124,25 @@ export default function WatchHistory({ userId, adminView = false }) {
       collection(db, `users/${uid}/WatchProgress`),
       orderBy("updatedAt", "desc")
     );
-    const unsub = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      setHistory(data);
-      setLoading(false);
-    });
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const data = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+        setHistoryState({ uid, items: data });
+      },
+      (err) => {
+        console.warn("[WatchHistory] snapshot error:", err.message);
+        setHistoryState({ uid, items: [] });
+      }
+    );
     return () => unsub();
   }, [uid]);
+
+  const loading = Boolean(uid && db) && historyState.uid !== uid;
+  const history = uid && historyState.uid === uid ? historyState.items : [];
 
   const handleDeleteClick = (slug) => {
     setDeleteTarget(slug);

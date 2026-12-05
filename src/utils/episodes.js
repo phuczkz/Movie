@@ -128,3 +128,27 @@ export const parseSeasonInfo = (name = "") => {
 
   return { baseName, type, season };
 };
+
+/**
+ * Build a /watch/:slug URL with safely encoded query parameters.
+ */
+export const buildWatchUrl = (slug, { episodeSlug, server, provider } = {}) => {
+  if (!slug) return "/";
+  const params = new URLSearchParams();
+  if (episodeSlug) params.set("episode", episodeSlug);
+  if (server) params.set("server", server);
+  if (provider) params.set("provider", provider);
+  const queryString = params.toString();
+  return `/watch/${slug}${queryString ? `?${queryString}` : ""}`;
+};
+
+/**
+ * Format episode display badge for watch history / continue watching cards.
+ */
+export const formatEpisodeBadge = (episodeName, emptyFallback = "") => {
+  if (!episodeName || episodeName === "Full" || episodeName === "Tập Full") {
+    return emptyFallback;
+  }
+  const str = String(episodeName).trim();
+  return str.toLowerCase().startsWith("tập") ? str : `Tập ${str}`;
+};

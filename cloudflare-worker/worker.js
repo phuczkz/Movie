@@ -64,6 +64,7 @@ function buildCorsHeaders(request, env) {
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Content-Type, Accept-Ranges, Cache-Control, ETag, Last-Modified",
     "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
   };
 }
 
@@ -94,19 +95,133 @@ function isAllowedHost(hostname, allowedHosts) {
   });
 }
 
-function isBlockedPrivateHost(hostname) {
-  const host = hostname.toLowerCase();
-
+function isPrivateIpv4Tuple(parts) {
+  const [a, b] = parts;
   return (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.startsWith("169.254.") ||
-    host === "::1" ||
-    host === "[::1]"
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
   );
+}
+
+function parseIpv4(host) {
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const parts = match.slice(1).map((n) => Number(n));
+  if (parts.some((n) => n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isBlockedPrivateHost(hostname) {
+  if (!hostname || typeof hostname !== "string") return true;
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    return true;
+  }
+
+  // Block integer / hex obfuscated IPv4 hostnames (e.g. 2130706433, 0x7f000001)
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4(host);
+  if (ipv4) {
+    return isPrivateIpv4Tuple(ipv4);
+  }
+
+  // IPv6 loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), IPv4-mapped
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1") return true;
+    if (/^(fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+      return true;
+    }
+    if (host.startsWith("::ffff:")) {
+      const mapped = host.slice("::ffff:".length);
+      const mappedIpv4 = parseIpv4(mapped);
+      return mappedIpv4 ? isPrivateIpv4Tuple(mappedIpv4) : true;
+    }
+  }
+
+  return false;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+class RedirectValidationError extends Error {
+  constructor(message, status = 403) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Fetch a URL while manually validating every HTTP redirect hop against SSRF/whitelist rules.
+ * Returns { response, finalUrl }.
+ */
+async function fetchWithSafeRedirects(
+  initialUrl,
+  buildFetchOptions,
+  validateTargetUrl,
+  maxRedirects = 4
+) {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const response = await fetch(currentUrl, {
+      ...buildFetchOptions(currentUrl),
+      redirect: "manual",
+    });
+
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return { response, finalUrl: currentUrl };
+    }
+
+    const location = response.headers.get("Location");
+    if (!location) {
+      return { response, finalUrl: currentUrl };
+    }
+
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      /* ignore */
+    }
+
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, currentUrl);
+    } catch {
+      throw new RedirectValidationError("Invalid redirect URL", 502);
+    }
+
+    if (!["http:", "https:"].includes(nextUrl.protocol)) {
+      throw new RedirectValidationError("Invalid redirect protocol", 403);
+    }
+
+    const validationError = validateTargetUrl(nextUrl);
+    if (validationError) {
+      throw new RedirectValidationError(
+        validationError.message,
+        validationError.status
+      );
+    }
+
+    currentUrl = nextUrl.toString();
+  }
+
+  throw new RedirectValidationError("Too many redirects", 502);
 }
 
 function buildUpstreamHeaders(request, targetUrl) {
@@ -301,16 +416,21 @@ async function handleImage(request, env, ctx, corsHeaders) {
     );
   }
 
-  // Only allow whitelisted image source domains
-  const hostname = parsedTarget.hostname.toLowerCase();
-  const isAllowed = IMAGE_ALLOWED_HOSTS.some(
-    (host) => hostname === host || hostname.endsWith(`.${host}`)
-  );
+  const validateImageTarget = (parsed) => {
+    if (isBlockedPrivateHost(parsed.hostname)) {
+      return { message: "Blocked private host", status: 403 };
+    }
+    if (!isAllowedHost(parsed.hostname, IMAGE_ALLOWED_HOSTS)) {
+      return { message: "Image host not allowed", status: 403 };
+    }
+    return null;
+  };
 
-  if (!isAllowed) {
+  const initialValidationError = validateImageTarget(parsedTarget);
+  if (initialValidationError) {
     return jsonResponse(
-      { error: "Image host not allowed" },
-      403,
+      { error: initialValidationError.message },
+      initialValidationError.status,
       corsHeaders
     );
   }
@@ -336,10 +456,6 @@ async function handleImage(request, env, ctx, corsHeaders) {
 
   // Cache miss — fetch from origin
   try {
-    const upstreamHeaders = buildUpstreamHeaders(request, targetUrl);
-    // Accept any image format from origin
-    upstreamHeaders.set("Accept", "image/webp,image/avif,image/*,*/*");
-
     // Timeout upstream fetch after 4 seconds to prevent hanging on throttled origins
     const timeoutController = new AbortController();
     const timer = setTimeout(() => timeoutController.abort(), 4000);
@@ -351,16 +467,25 @@ async function handleImage(request, env, ctx, corsHeaders) {
 
     let upstream;
     try {
-      upstream = await fetch(targetUrl, {
-        method: "GET",
-        headers: upstreamHeaders,
-        redirect: "follow",
-        signal: timeoutController.signal,
-        cf: {
-          cacheEverything: true,
-          cacheTtl: 2592000, // Cache for 30 days on Cloudflare edge
+      const result = await fetchWithSafeRedirects(
+        targetUrl,
+        (hopUrl) => {
+          const upstreamHeaders = buildUpstreamHeaders(request, hopUrl);
+          // Accept any image format from origin
+          upstreamHeaders.set("Accept", "image/webp,image/avif,image/*,*/*");
+          return {
+            method: "GET",
+            headers: upstreamHeaders,
+            signal: timeoutController.signal,
+            cf: {
+              cacheEverything: true,
+              cacheTtl: 2592000, // Cache for 30 days on Cloudflare edge
+            },
+          };
         },
-      });
+        validateImageTarget
+      );
+      upstream = result.response;
     } finally {
       clearTimeout(timer);
       if (request.signal) {
@@ -423,12 +548,13 @@ async function handleImage(request, env, ctx, corsHeaders) {
 
     return response;
   } catch (err) {
+    const status = err instanceof RedirectValidationError ? err.status : 502;
     return jsonResponse(
       {
         error: "Image proxy error",
         message: err instanceof Error ? err.message : "Unknown error",
       },
-      502,
+      status,
       corsHeaders
     );
   }
@@ -438,9 +564,9 @@ async function handleTmdb(request, env, corsHeaders) {
   const url = new URL(request.url);
   const tmdbPath = url.pathname.replace(/^\/tmdb\/?/, "");
 
-  if (!tmdbPath) {
+  if (!tmdbPath || tmdbPath.includes("..") || /^https?:/i.test(tmdbPath)) {
     return jsonResponse(
-      { error: "Missing TMDB path" },
+      { error: "Invalid TMDB path" },
       400,
       corsHeaders
     );
@@ -457,6 +583,16 @@ async function handleTmdb(request, env, corsHeaders) {
   }
 
   const tmdbUrl = new URL(`https://api.themoviedb.org/3/${tmdbPath}`);
+  if (
+    tmdbUrl.origin !== "https://api.themoviedb.org" ||
+    !tmdbUrl.pathname.startsWith("/3/")
+  ) {
+    return jsonResponse(
+      { error: "Invalid TMDB path" },
+      400,
+      corsHeaders
+    );
+  }
 
   url.searchParams.forEach((value, key) => {
     if (key !== "api_key") {
@@ -472,6 +608,7 @@ async function handleTmdb(request, env, corsHeaders) {
       headers: {
         Accept: "application/json",
       },
+      redirect: "manual",
       signal: request.signal, // Hủy tải từ TMDB nếu client hủy
       cf: {
         cacheEverything: true,
@@ -570,14 +707,6 @@ export default {
       );
     }
 
-    if (isBlockedPrivateHost(parsedTarget.hostname)) {
-      return jsonResponse(
-        { error: "Blocked private host" },
-        403,
-        corsHeaders
-      );
-    }
-
     const allowedHosts = getListFromEnv(
       env,
       "ALLOWED_HOSTS",
@@ -586,13 +715,25 @@ export default {
 
     const allowAllHosts = env?.ALLOW_ALL_HOSTS === "true";
 
-    if (!allowAllHosts && !isAllowedHost(parsedTarget.hostname, allowedHosts)) {
-      return jsonResponse(
-        {
-          error:
+    const validateProxyTarget = (parsed) => {
+      if (isBlockedPrivateHost(parsed.hostname)) {
+        return { message: "Blocked private host", status: 403 };
+      }
+      if (!allowAllHosts && !isAllowedHost(parsed.hostname, allowedHosts)) {
+        return {
+          message:
             "Host not allowed. Configure ALLOWED_HOSTS in Worker variables.",
-        },
-        403,
+          status: 403,
+        };
+      }
+      return null;
+    };
+
+    const initialValidationError = validateProxyTarget(parsedTarget);
+    if (initialValidationError) {
+      return jsonResponse(
+        { error: initialValidationError.message },
+        initialValidationError.status,
         corsHeaders
       );
     }
@@ -623,16 +764,21 @@ export default {
     }
 
     try {
-      const upstreamHeaders = buildUpstreamHeaders(request, targetUrl);
-      const isMedia = isMediaSegment(parsedTarget.pathname);
-
-      const upstream = await fetch(targetUrl, {
-        method: request.method,
-        headers: upstreamHeaders,
-        redirect: "follow",
-        signal: request.signal, // QUAN TRỌNG: Hủy tải từ server gốc (ophim, kkphim) nếu người dùng tua video
-        cf: isMedia ? { cacheEverything: true, cacheTtl: 86400 } : {}
-      });
+      const { response: upstream, finalUrl } = await fetchWithSafeRedirects(
+        targetUrl,
+        (hopUrl) => {
+          const hopPath = new URL(hopUrl).pathname;
+          return {
+            method: request.method,
+            headers: buildUpstreamHeaders(request, hopUrl),
+            signal: request.signal, // QUAN TRỌNG: Hủy tải từ server gốc nếu người dùng tua video
+            cf: isMediaSegment(hopPath)
+              ? { cacheEverything: true, cacheTtl: 86400 }
+              : {},
+          };
+        },
+        validateProxyTarget
+      );
 
       if (
         !upstream.ok &&
@@ -646,7 +792,8 @@ export default {
         );
       }
 
-      const pathname = parsedTarget.pathname.toLowerCase();
+      const finalParsed = new URL(finalUrl);
+      const pathname = finalParsed.pathname.toLowerCase();
       const contentType = upstream.headers.get("Content-Type") || "";
 
       const isM3u8 =
@@ -667,7 +814,7 @@ export default {
         const originalText = await upstream.text();
         const rewrittenText = rewriteM3u8(
           originalText,
-          targetUrl,
+          finalUrl,
           request.url
         );
 
@@ -724,12 +871,13 @@ export default {
 
       return response;
     } catch (err) {
+      const status = err instanceof RedirectValidationError ? err.status : 502;
       return jsonResponse(
         {
           error: "Proxy error",
           message: err instanceof Error ? err.message : "Unknown error",
         },
-        502,
+        status,
         corsHeaders
       );
     }

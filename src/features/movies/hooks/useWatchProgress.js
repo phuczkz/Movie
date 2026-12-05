@@ -16,105 +16,116 @@ import {
 import { db } from '@/firebase.config.js';
 import { useAuth } from '@/features/auth/context/AuthContext.jsx';
 
-const MIN_SECONDS_TO_SAVE = 10;
-
+export const MIN_SECONDS_TO_SAVE = 10;
+export const MIN_SECONDS_CONTINUE_WATCHING = 30;
 const SAVE_DEBOUNCE_MS = 15_000;
+const MAX_HISTORY_DOCS = 50;
+const CLEANUP_BATCH_SIZE = 20;
+const CLEANUP_COOLDOWN_MS = 10 * 60 * 1000;
+
+const lastCleanupByUid = new Map();
+
+const buildProgressPayload = (slug, data) => ({
+  slug,
+  episodeSlug: data.episodeSlug || null,
+  episodeName: data.episodeName || null,
+  episodeNumber: Number.isFinite(Number(data.episodeNumber))
+    ? Number(data.episodeNumber)
+    : null,
+  server: data.server || null,
+  currentTime: Math.floor(data.currentTime),
+  duration: Math.floor(Number.isFinite(Number(data.duration)) ? Number(data.duration) : 0),
+  movieName: data.movieName || null,
+  seasonNumber: data.seasonNumber !== undefined ? data.seasonNumber : null,
+  posterUrl: data.posterUrl || null,
+  updatedAt: serverTimestamp(),
+});
+
+const cleanupOldProgressIfNeeded = async (uid) => {
+  const now = Date.now();
+  const lastRun = lastCleanupByUid.get(uid) || 0;
+  if (now - lastRun < CLEANUP_COOLDOWN_MS) return;
+  lastCleanupByUid.set(uid, now);
+
+  const coll = collection(db, "users", uid, "WatchProgress");
+  const snapshotCount = await getCountFromServer(coll);
+  if (snapshotCount.data().count <= MAX_HISTORY_DOCS) return;
+
+  const q = query(coll, orderBy("updatedAt", "asc"), limit(CLEANUP_BATCH_SIZE));
+  const oldDocs = await getDocs(q);
+  if (oldDocs.empty) return;
+
+  const batch = writeBatch(db);
+  oldDocs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
+};
 
 export const useWatchProgress = () => {
   const { user } = useAuth();
+  const uid = user?.uid || null;
   const lastSaveRef = useRef(0);
+
+  const writeProgress = useCallback(
+    async (slug, data) => {
+      if (!uid || !db || !slug) return false;
+      if (!data || !Number.isFinite(data.currentTime) || data.currentTime < MIN_SECONDS_TO_SAVE) {
+        return false;
+      }
+
+      const ref = doc(db, "users", uid, "WatchProgress", slug);
+      await setDoc(ref, buildProgressPayload(slug, data), { merge: true });
+      return true;
+    },
+    [uid]
+  );
 
   const saveProgress = useCallback(
     async (slug, data) => {
-      if (!user || !db || !slug) return;
-      if (!data || data.currentTime < MIN_SECONDS_TO_SAVE) return;
+      if (!uid || !db || !slug) return;
+      if (!data || !Number.isFinite(data.currentTime) || data.currentTime < MIN_SECONDS_TO_SAVE) {
+        return;
+      }
 
-      // Simple debounce: skip if called too soon after the last save
       const now = Date.now();
       if (now - lastSaveRef.current < SAVE_DEBOUNCE_MS) return;
       lastSaveRef.current = now;
 
       try {
-        const ref = doc(db, "users", user.uid, "WatchProgress", slug);
-        await setDoc(
-          ref,
-          {
-            slug,
-            episodeSlug: data.episodeSlug || null,
-            episodeName: data.episodeName || null,
-            episodeNumber: Number.isFinite(Number(data.episodeNumber))
-              ? Number(data.episodeNumber)
-              : null,
-            server: data.server || null,
-            currentTime: Math.floor(data.currentTime),
-            duration: Math.floor(data.duration || 0),
-            movieName: data.movieName || null,
-            seasonNumber: data.seasonNumber !== undefined ? data.seasonNumber : null,
-            posterUrl: data.posterUrl || null,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+        await writeProgress(slug, data);
       } catch (err) {
         // Silently fail — progress saving is not critical
         console.warn("[WatchProgress] save failed:", err.message);
       }
     },
-    [user]
+    [uid, writeProgress]
   );
 
   const forceSave = useCallback(
-    async (slug, data) => {
-      if (!user || !db || !slug) return;
-      if (!data || data.currentTime < MIN_SECONDS_TO_SAVE) return;
+    async (slug, data, options = {}) => {
+      if (!uid || !db || !slug) return;
+      if (!data || !Number.isFinite(data.currentTime) || data.currentTime < MIN_SECONDS_TO_SAVE) {
+        return;
+      }
 
       lastSaveRef.current = Date.now();
       try {
-        const ref = doc(db, "users", user.uid, "WatchProgress", slug);
-        await setDoc(
-          ref,
-          {
-            slug,
-            episodeSlug: data.episodeSlug || null,
-            episodeName: data.episodeName || null,
-            episodeNumber: Number.isFinite(Number(data.episodeNumber))
-              ? Number(data.episodeNumber)
-              : null,
-            server: data.server || null,
-            currentTime: Math.floor(data.currentTime),
-            duration: Math.floor(data.duration || 0),
-            movieName: data.movieName || null,
-            seasonNumber: data.seasonNumber !== undefined ? data.seasonNumber : null,
-            posterUrl: data.posterUrl || null,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-
-        // Kiểm tra và dọn dẹp lịch sử nếu vượt quá 50 phim
-        const coll = collection(db, "users", user.uid, "WatchProgress");
-        const snapshotCount = await getCountFromServer(coll);
-        if (snapshotCount.data().count > 50) {
-          // Xoá 20 phim cũ nhất (tính theo updatedAt tăng dần)
-          const q = query(coll, orderBy("updatedAt", "asc"), limit(20));
-          const oldDocs = await getDocs(q);
-          const batch = writeBatch(db);
-          oldDocs.forEach((d) => batch.delete(d.ref));
-          await batch.commit();
+        const saved = await writeProgress(slug, data);
+        if (saved && !options.skipCleanup) {
+          await cleanupOldProgressIfNeeded(uid);
         }
       } catch (err) {
         console.warn("[WatchProgress] force save failed:", err.message);
       }
     },
-    [user]
+    [uid, writeProgress]
   );
 
   const loadProgress = useCallback(
     async (slug) => {
-      if (!user || !db || !slug) return null;
+      if (!uid || !db || !slug) return null;
 
       try {
-        const ref = doc(db, "users", user.uid, "WatchProgress", slug);
+        const ref = doc(db, "users", uid, "WatchProgress", slug);
         const snapshot = await getDoc(ref);
         if (!snapshot.exists()) return null;
         return snapshot.data();
@@ -123,20 +134,20 @@ export const useWatchProgress = () => {
         return null;
       }
     },
-    [user]
+    [uid]
   );
 
   const clearProgress = useCallback(
     async (slug) => {
-      if (!user || !db || !slug) return;
+      if (!uid || !db || !slug) return;
       try {
-        const ref = doc(db, "users", user.uid, "WatchProgress", slug);
+        const ref = doc(db, "users", uid, "WatchProgress", slug);
         await deleteDoc(ref);
       } catch (err) {
         console.warn("[WatchProgress] clear failed:", err.message);
       }
     },
-    [user]
+    [uid]
   );
 
   return { saveProgress, forceSave, loadProgress, clearProgress };

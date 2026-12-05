@@ -24,31 +24,26 @@ const PlayerSection = memo(
     onReady,
     player,
     subtitles = [],
-    showSubtitleOverlay = false, // Thay đổi giá trị mặc định sang false
-    setShowSubtitleOverlay,
-    selectedSubLanguage,
-    setSelectedSubLanguage,
+    showSubtitleOverlay = false,
   }) => {
     const [activeLine, setActiveLine] = useState(null);
     // Keep a ref to avoid stale closure inside the event handler
     const activeLineRef = useRef(null);
+    const hasSubtitles = Boolean(player && subtitles && subtitles.length > 0 && showSubtitleOverlay);
 
     // Listen to video:timeupdate to extract active subtitle line
     useEffect(() => {
-      if (!player || !subtitles || subtitles.length === 0 || !showSubtitleOverlay) {
-        if (activeLineRef.current !== null) {
-          activeLineRef.current = null;
-          // eslint-disable-next-line react-hooks/set-state-in-effect
-          setActiveLine(null);
-        }
+      if (!hasSubtitles) {
+        activeLineRef.current = null;
         return;
       }
 
       const handleTimeUpdate = () => {
         const time = player.video.currentTime;
-        const current = subtitles.find(
-          (line) => time >= line.startTime && time <= line.endTime
-        ) || null;
+        const current =
+          subtitles.find(
+            (line) => time >= line.startTime && time <= line.endTime
+          ) || null;
         if (current !== activeLineRef.current) {
           activeLineRef.current = current;
           setActiveLine(current);
@@ -57,7 +52,9 @@ const PlayerSection = memo(
 
       player.on("video:timeupdate", handleTimeUpdate);
       return () => player.off("video:timeupdate", handleTimeUpdate);
-    }, [player, subtitles, showSubtitleOverlay]);
+    }, [player, subtitles, hasSubtitles]);
+
+    const visibleActiveLine = hasSubtitles ? activeLine : null;
 
     return (
       <div
@@ -125,25 +122,21 @@ const PlayerSection = memo(
               isLastEpisodeOfSeason={isLastEpisodeOfSeason}
               movieSlug={movie?.slug}
               onReady={onReady}
-              selectedSubLanguage={selectedSubLanguage}
-              setSelectedSubLanguage={setSelectedSubLanguage}
-              showSubtitleOverlay={showSubtitleOverlay}
-              setShowSubtitleOverlay={setShowSubtitleOverlay}
             />
 
             {/* Custom Bilingual Subtitle Overlay */}
-            {showSubtitleOverlay && activeLine && player?.template?.$player
+            {visibleActiveLine && player?.template?.$player
               ? createPortal(
                   <div className="absolute top-[calc(0.5rem+env(safe-area-inset-top,0px))] sm:top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-20 pointer-events-none w-full max-w-[90%] sm:max-w-[80%] md:max-w-[70%] text-center">
                     <div className="inline-block whitespace-pre-line px-2">
-                      {activeLine.text && (
+                      {visibleActiveLine.text && (
                         <p className="text-white text-[13px] sm:text-base md:text-lg lg:text-xl font-bold leading-normal tracking-wide drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)]">
-                          {activeLine.text}
+                          {visibleActiveLine.text}
                         </p>
                       )}
-                      {activeLine.translation && activeLine.translation !== activeLine.text && (
+                      {visibleActiveLine.translation && visibleActiveLine.translation !== visibleActiveLine.text && (
                         <p className="text-emerald-400 text-[11px] sm:text-sm md:text-base lg:text-lg font-semibold mt-0.5 sm:mt-1 leading-normal tracking-wide drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)]">
-                          {activeLine.translation}
+                          {visibleActiveLine.translation}
                         </p>
                       )}
                     </div>

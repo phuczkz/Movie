@@ -1,7 +1,11 @@
 const DIRECT_CDN_HOSTS = [
-  "ophim.live",
-  "ophim1.com",
   "phimimg.com",
+];
+
+const IMAGE_PROXY_HOSTS = [
+  "phimimg.com",
+  "image.tmdb.org",
+  "images.unsplash.com",
 ];
 
 const STREAM_PROXY = (
@@ -238,11 +242,6 @@ export const getProxiedAvatar = (url, size = 100) => {
     if (!hostname) return trimmed;
 
     // If the avatar host is in our Worker whitelist, use /img/ route
-    const IMAGE_PROXY_HOSTS = [
-      "phimimg.com", "img.ophim.live", "ophim1.com", "ophim.live",
-      "image.tmdb.org", "images.unsplash.com",
-    ];
-
     const isProxyable = IMAGE_PROXY_HOSTS.some(
       (host) => hostname === host || hostname.endsWith(`.${host}`)
     );

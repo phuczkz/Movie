@@ -1,20 +1,18 @@
-import {
-  Calendar,
-} from "lucide-react";
-import { doc, onSnapshot, increment, setDoc, serverTimestamp, arrayUnion } from "firebase/firestore";
-import { db } from '@/firebase.config.js';
-import { useMemo, useState, useEffect, useCallback, useRef } from "react";
+import { Calendar } from "lucide-react";
+import { useMemo, useState, useEffect, useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
-import { useMovieDetail } from '@/features/movies/hooks/useMovieDetail.js';
 import { useSavedMovie } from '@/features/movies/hooks/useSavedMovie.js';
-import { useSearchMovies } from '@/features/movies/hooks/useSearchMovies.js';
 import { useMoviesList } from '@/features/movies/hooks/useMoviesList.js';
 import { useKKphimByCountry } from '@/features/movies/hooks/useKKphimMovies.js';
-import { useWatchProgress } from '@/features/movies/hooks/useWatchProgress.js';
+import { useWatchProgress, MIN_SECONDS_TO_SAVE } from '@/features/movies/hooks/useWatchProgress.js';
 import { useActorsWithTmdbImages } from '@/features/movies/hooks/useActorsWithTmdbImages.js';
+import { useMovieOverride } from '@/features/movies/hooks/useMovieOverride.js';
+import { useTrackMovieView } from '@/features/movies/hooks/useTrackMovieView.js';
+import { useResolvedMovie, normalizeMovieActors } from '@/features/movies/hooks/useResolvedMovie.js';
 import { useAuth } from '@/features/auth/context/AuthContext.jsx';
 import {
+  buildWatchUrl,
   getLatestEpisodeNumber,
   normalizeServerLabel,
   parseEpisodeNumber,
@@ -33,25 +31,34 @@ const Detail = () => {
   const { slug } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const { data, isLoading } = useMovieDetail(slug);
   const { user, loading: authLoading } = useAuth();
   const { loadProgress, clearProgress } = useWatchProgress();
-  const { groups, currentSeason } = useSeries(data?.movie);
 
   // Thừa hưởng dữ liệu cơ bản từ card (poster, name) nếu có, để tránh "Chưa có tên"
   const passedMovie = location.state?.movie;
   const passedPoster = location.state?.posterSrc;
   const passedThumb = location.state?.thumbSrc;
 
+  const [resumeData, setResumeData] = useState(null);
+  const [showResumeModal, setShowResumeModal] = useState(false);
+
+  const movieOverride = useMovieOverride(slug);
+  const {
+    data,
+    baseMovie,
+    baseEpisodes,
+    isTmdb,
+    loadingAlts,
+    altDetail,
+    isLoading,
+  } = useResolvedMovie(slug);
+
+  const { groups, currentSeason } = useSeries(data?.movie);
+
   const movieToQuery = data?.movie || passedMovie;
   const { backdropMap } = useMovieBackdrops(movieToQuery ? [movieToQuery] : []);
   const activeTmdbBackdrop = movieToQuery ? backdropMap.get(movieToQuery.slug) : null;
 
-  const [resumeData, setResumeData] = useState(null);
-  const [showResumeModal, setShowResumeModal] = useState(false);
-  const [movieOverride, setMovieOverride] = useState(null);
-  const { movie: baseMovie, episodes: baseEpisodes = [] } = data || {};
-  const isTmdb = baseMovie?.slug?.startsWith("tmdb-");
   const tmdbScheduleId = isTmdb ? baseMovie?.origin?.id : baseMovie?.tmdb?.id;
   const tmdbScheduleMediaType = isTmdb
     ? baseMovie?.origin_type
@@ -73,95 +80,44 @@ const Detail = () => {
     select: (eps) => (Array.isArray(eps) ? eps : []),
   });
 
-  // Listen for admin movie override (trailer mode)
-  useEffect(() => {
-    if (!db || !slug) return;
-    const unsub = onSnapshot(
-      doc(db, "movieOverrides", slug),
-      (snap) => {
-        setMovieOverride(snap.exists() ? snap.data() : { mode: "full" });
-      },
-      (err) => {
-        console.warn("MovieOverride error:", err);
-        setMovieOverride({ mode: "full" });
-      }
-    );
-    return unsub;
-  }, [slug, setMovieOverride]);
-
   // Load watch progress for the modal
   useEffect(() => {
     if (!user || !slug) return;
     let cancelled = false;
-    loadProgress(slug).then((data) => {
-      if (cancelled || !data) return;
-      if (data.currentTime > 10) {
-        setResumeData(data);
+    loadProgress(slug).then((progress) => {
+      if (cancelled || !progress) return;
+      if (progress.currentTime > MIN_SECONDS_TO_SAVE) {
+        setResumeData(progress);
         setShowResumeModal(true);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [user, slug, loadProgress, setResumeData, setShowResumeModal]);
+  }, [user, slug, loadProgress]);
 
   const handleResume = useCallback(() => {
     if (!resumeData) return;
-    const q = new URLSearchParams();
-    if (resumeData.episodeSlug) q.set("episode", resumeData.episodeSlug);
-    if (resumeData.server) q.set("server", resumeData.server);
-    navigate(`/watch/${slug}?${q.toString()}`, {
-      state: { initialTime: resumeData.currentTime },
-    });
+    navigate(
+      buildWatchUrl(slug, {
+        episodeSlug: resumeData.episodeSlug,
+        server: resumeData.server,
+      }),
+      { state: { initialTime: resumeData.currentTime } }
+    );
   }, [resumeData, slug, navigate]);
 
   const handleStartFromBeginning = useCallback(() => {
     clearProgress(slug);
     setShowResumeModal(false);
-  }, [slug, clearProgress, setShowResumeModal]);
+  }, [slug, clearProgress]);
 
-  // Only search for alternatives if this is a TMDB-primary movie AND we don't have enough episodes yet
-  const needsAltSearch = isTmdb && (!baseEpisodes || baseEpisodes.length < 1);
-  const { data: altResults = [], isLoading: loadingAlts } = useSearchMovies(
-    needsAltSearch ? baseMovie?.name : ""
-  );
-
-  const bestAltMatch = useMemo(() => {
-    if (!isTmdb || loadingAlts) return null;
-    const normalized = (text) => (text || "").toLowerCase().trim();
-    const namesToMatch = [baseMovie?.name, baseMovie?.origin_name]
-      .flatMap(n => n ? [normalized(n)] : []);
-    const targetYear = baseMovie?.year;
-
-    return altResults.find((m) => {
-      const nameHit =
-        namesToMatch.includes(normalized(m.name)) ||
-        namesToMatch.includes(normalized(m.origin_name));
-      const yearHit =
-        targetYear && m.year ? String(m.year) === String(targetYear) : true;
-      return nameHit && yearHit;
-    });
-  }, [
-    altResults,
-    baseMovie?.name,
-    baseMovie?.origin_name,
-    baseMovie?.year,
-    isTmdb,
-    loadingAlts,
-  ]);
   const {
     isSaved,
     loading: saving,
     error,
     toggleSave,
   } = useSavedMovie(baseMovie);
-
-  const altSlug =
-    bestAltMatch && bestAltMatch.slug !== slug ? bestAltMatch.slug : null;
-
-  const { data: altDetail } = useMovieDetail(
-    altSlug && altSlug !== slug ? altSlug : null
-  );
 
   const episodes = useMemo(() => {
     const altEpisodes = altDetail?.episodes || [];
@@ -177,7 +133,7 @@ const Detail = () => {
   }, [altDetail?.movie, baseMovie, passedMovie]);
 
   const categorySlugs = useMemo(
-    () => (movie?.category || []).flatMap((c) => c.slug ? [c.slug] : []),
+    () => (movie?.category || []).flatMap((c) => (c.slug ? [c.slug] : [])),
     [movie?.category]
   );
   const countrySlug = movie?.country?.[0]?.slug;
@@ -188,36 +144,7 @@ const Detail = () => {
     return () => clearTimeout(timer);
   }, []);
 
-  const trackedViewSlugRef = useRef(null);
-  // ––– View Tracking Logic (Request Volume) –––
-  useEffect(() => {
-    if (!slug || !db || authLoading || !movie?.name) return;
-    if (trackedViewSlugRef.current === slug) return;
-    trackedViewSlugRef.current = slug;
-
-    const trackView = async () => {
-      try {
-        const viewRef = doc(db, "movieViews", slug);
-        const updateData = {
-          slug,
-          name: movie?.name || movie?.title || slug,
-          poster: movie?.poster_url || movie?.thumb_url || "",
-          views: increment(1),
-          lastViewedAt: serverTimestamp(),
-        };
-
-        if (user?.uid) {
-          updateData.userIds = arrayUnion(user.uid);
-        }
-
-        await setDoc(viewRef, updateData, { merge: true });
-      } catch (err) {
-        console.warn("[ViewTracking] Error updating views:", err);
-      }
-    };
-
-    trackView();
-  }, [slug, movie, user, authLoading]); // Count at most once per visit to this page
+  useTrackMovieView(slug, movie, user, authLoading);
 
   const { data: cat1Pool = [] } = useMoviesList("latest", categorySlugs[0], {
     enabled: deferLoad && !!categorySlugs[0],
@@ -312,59 +239,10 @@ const Detail = () => {
     return episodes;
   }, [episodes, selectedServer, serverGroups]);
 
-  const actors = useMemo(() => {
-    // Prioritize actors from the original TMDB source if available
-    const baseActors = baseMovie?.slug?.startsWith("tmdb-")
-      ? baseMovie?.actor
-      : null;
-
-    const pools = [
-      baseActors,
-      movie?.actor,
-      movie?.actors,
-      movie?.cast,
-      movie?.origin?.actor,
-      movie?.origin?.actors,
-      movie?.origin?.cast,
-    ];
-
-    const collect = pools.flatMap((item) => {
-      if (!item) return [];
-      if (Array.isArray(item)) return item;
-      if (typeof item === "string") return item.split(/[,/|]/);
-      return [];
-    });
-
-    const normalized = collect.flatMap((entry) => {
-      if (!entry) return [];
-      let parsed = null;
-      if (typeof entry === "string") {
-        parsed = { id: null, name: entry.trim(), image: null };
-      } else if (typeof entry === "object") {
-        parsed = {
-          id: entry.id || entry.tmdb_id || entry.person_id || null,
-          name: String(
-            entry.name || entry.full_name || entry.title || ""
-          ).trim(),
-          image:
-            entry.avatar ||
-            entry.image ||
-            entry.profile_path ||
-            entry.photo ||
-            entry.thumbnail ||
-            null,
-        };
-      }
-      return parsed && parsed.name ? [parsed] : [];
-    });
-
-    const seen = new Set();
-    return normalized.filter((item) => {
-      if (seen.has(item.name)) return false;
-      seen.add(item.name);
-      return true;
-    });
-  }, [movie, baseMovie?.actor, baseMovie?.slug]);
+  const actors = useMemo(
+    () => normalizeMovieActors(movie, baseMovie),
+    [movie, baseMovie]
+  );
 
   const { data: actorsWithImages = actors } = useActorsWithTmdbImages(actors, {
     enabled: deferLoad,

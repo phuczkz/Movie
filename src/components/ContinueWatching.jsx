@@ -5,39 +5,55 @@ import { Play, Clock, ChevronRight, X } from "lucide-react";
 import { db } from '@/firebase.config.js';
 import { useAuth } from '@/features/auth/context/AuthContext.jsx';
 import { getOptimizedPoster } from '@/utils/image-helper.js';
+import { formatTime } from '@/utils/time.js';
+import { buildWatchUrl, formatEpisodeBadge } from '@/utils/episodes.js';
+import { MIN_SECONDS_CONTINUE_WATCHING } from '@/features/movies/hooks/useWatchProgress.js';
 
-const formatTime = (secs) => {
-  if (!secs) return "0:00";
-  const s = Math.floor(secs);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
-  return `${m}:${String(sec).padStart(2, "0")}`;
-};
+const CONTINUE_WATCHING_LIMIT = 10;
+const CONTINUE_WATCHING_FETCH_LIMIT = 25;
 
 const ContinueWatching = () => {
   const { user } = useAuth();
-  const [items, setItems] = useState([]);
+  const uid = user?.uid || null;
+  const [snapshotState, setSnapshotState] = useState({ uid: null, items: [] });
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
-    if (!user || !db) return;
-    const q = query(
-      collection(db, `users/${user.uid}/WatchProgress`),
-      orderBy("updatedAt", "desc"),
-      limit(10)
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(item => item.currentTime > 30 && item.posterUrl); // Only items with meaningful progress & poster
-      setItems(data);
-    });
-    return () => unsubscribe();
-  }, [user]);
+    if (!uid || !db) return;
 
-  if (!user || items.length === 0 || dismissed) return null;
+    const q = query(
+      collection(db, `users/${uid}/WatchProgress`),
+      orderBy("updatedAt", "desc"),
+      limit(CONTINUE_WATCHING_FETCH_LIMIT)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const data = snapshot.docs
+          .map((doc) => ({ id: doc.id, ...doc.data() }))
+          .filter(
+            (item) =>
+              Number.isFinite(item.currentTime) &&
+              item.currentTime > MIN_SECONDS_CONTINUE_WATCHING &&
+              Boolean(item.posterUrl)
+          )
+          .slice(0, CONTINUE_WATCHING_LIMIT);
+
+        setSnapshotState({ uid, items: data });
+      },
+      (err) => {
+        console.warn("[ContinueWatching] snapshot error:", err.message);
+        setSnapshotState({ uid, items: [] });
+      }
+    );
+
+    return () => unsubscribe();
+  }, [uid]);
+
+  const items = uid && snapshotState.uid === uid ? snapshotState.items : [];
+
+  if (!uid || items.length === 0 || dismissed) return null;
 
   return (
     <section className="relative">
@@ -66,23 +82,16 @@ const ContinueWatching = () => {
         {items.map((item) => {
           const progress = item.duration > 0 ? Math.min((item.currentTime / item.duration) * 100, 100) : 0;
           const posterSrc = getOptimizedPoster(item.posterUrl, 300, 75) || item.posterUrl;
-
-          const epLabel =
-            item.episodeName === "Full" || item.episodeName === "Tập Full" || !item.episodeName
-              ? ""
-              : String(item.episodeName).toLowerCase().startsWith("tập")
-                ? item.episodeName
-                : `Tập ${item.episodeName}`;
-
-          const watchQuery = new URLSearchParams();
-          if (item.episodeSlug) watchQuery.set("episode", item.episodeSlug);
-          if (item.server) watchQuery.set("server", item.server);
-          const queryString = watchQuery.toString();
+          const epLabel = formatEpisodeBadge(item.episodeName, "");
+          const watchTo = buildWatchUrl(item.slug, {
+            episodeSlug: item.episodeSlug,
+            server: item.server,
+          });
 
           return (
             <Link
               key={item.id}
-              to={`/watch/${item.slug}${queryString ? `?${queryString}` : ""}`}
+              to={watchTo}
               state={{ initialTime: item.currentTime }}
               className="group relative flex-shrink-0 w-[140px] sm:w-[160px] md:w-[170px] flex flex-col"
             >
@@ -94,8 +103,10 @@ const ContinueWatching = () => {
                   className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
                   loading="lazy"
                   onError={(e) => {
-                    e.target.onerror = null;
-                    e.target.src = item.posterUrl;
+                    e.currentTarget.onerror = null;
+                    if (e.currentTarget.src !== item.posterUrl) {
+                      e.currentTarget.src = item.posterUrl;
+                    }
                   }}
                 />
 

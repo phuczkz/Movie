@@ -13,6 +13,130 @@ import { useMovieRating } from "@/features/movies/hooks/useMovieRating.js";
 import RatingModal from "./RatingModal.jsx";
 import ShareButton from '@/components/ShareButton.jsx';
 import { sanitizeHtml } from '@/utils/sanitize';
+import { buildWatchUrl } from '@/utils/episodes.js';
+
+const PILL_CLASS = "rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1";
+
+const getEpisodeNum = (str) => {
+  if (!str) return null;
+  const match = String(str).match(/(\d+)/);
+  return match ? parseInt(match[1], 10) : null;
+};
+
+const computeDetailBadgeText = ({ isTrailer, movieOverride, movie, isMovie, epTotal, latestEpisodeNumber }) => {
+  if (isTrailer || movieOverride?.mode === "trailer") {
+    return "Trailer";
+  }
+
+  const type = movie?.type || "";
+  if (isMovie || type === "single" || type === "phimle") {
+    return "Full";
+  }
+
+  const totalEps = movie?.episode_total ? String(movie.episode_total).trim() : "";
+  const currentEps = movie?.episode_current ? String(movie.episode_current).trim() : "";
+  const totalNum = getEpisodeNum(totalEps) || (epTotal > 0 ? epTotal : null);
+  let currNum = getEpisodeNum(currentEps) || (latestEpisodeNumber >= 0 ? latestEpisodeNumber : null);
+
+  const isCompleted =
+    currentEps.toLowerCase().includes("hoàn tất") ||
+    currentEps.toLowerCase().includes("full");
+  if (currNum === null && isCompleted && totalNum !== null) {
+    currNum = totalNum;
+  }
+
+  if (currNum !== null && totalNum !== null) {
+    return `Tập ${currNum}/${totalNum}`;
+  }
+  if (currNum !== null) {
+    return `Tập ${currNum}`;
+  }
+  if (totalNum !== null) {
+    return `Tập ${totalNum}/${totalNum}`;
+  }
+  if (isCompleted) {
+    return "Hoàn Tất";
+  }
+  return currentEps || "Đang Cập Nhật";
+};
+
+const MetadataPills = ({
+  movie,
+  detailBadgeText,
+  showQuality,
+  showLang,
+  visibleTags,
+  className = "",
+}) => (
+  <div className={className}>
+    {movie?.year && <span className={PILL_CLASS}>{movie.year}</span>}
+    <span className={PILL_CLASS}>{detailBadgeText}</span>
+    {showQuality && <span className={PILL_CLASS}>{movie.quality}</span>}
+    {visibleTags && visibleTags.length > 0 ? (
+      visibleTags.map((tag) => (
+        <span key={tag} className={PILL_CLASS}>
+          {tag}
+        </span>
+      ))
+    ) : showLang ? (
+      <span className={PILL_CLASS}>{movie.lang}</span>
+    ) : null}
+    {movie?.time && <span className={PILL_CLASS}>{movie.time}</span>}
+    {movie?.country?.length > 0 && (
+      <span className={PILL_CLASS}>
+        {movie.country.map((c) => c.name || c).join(", ")}
+      </span>
+    )}
+    {movie?.category?.length > 0 && (
+      <span className={PILL_CLASS}>
+        {movie.category.map((c) => c.name || c).join(", ")}
+      </span>
+    )}
+  </div>
+);
+
+const WatchOrTrailerButton = ({
+  isTrailerOnly,
+  hasEpisodes,
+  onWatch,
+  variant = "desktop",
+}) => {
+  const isMobile = variant === "mobile";
+
+  if (isTrailerOnly) {
+    return (
+      <button
+        type="button"
+        disabled
+        className={
+          isMobile
+            ? "w-full flex justify-center items-center gap-2.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 px-6 py-3.5 text-base font-bold select-none cursor-default relative z-30 shadow-lg shadow-amber-950/20"
+            : "inline-flex items-center gap-2 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 px-6 py-3 text-sm font-bold select-none cursor-default relative z-30 shadow-lg shadow-amber-950/20"
+        }
+      >
+        <Film className={isMobile ? "size-5 fill-current" : "size-4 fill-current"} />
+        <span>Trailer</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onWatch}
+      className={`${
+        isMobile
+          ? "w-full flex justify-center items-center gap-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-slate-950 px-6 py-3.5 text-base font-bold active:scale-[0.98] transition-all cursor-pointer relative z-30"
+          : "inline-flex items-center gap-2 rounded-full bg-emerald-500 hover:bg-emerald-400 px-6 py-3 text-sm font-bold text-slate-950 transition hover:-translate-y-[1px] relative z-30 cursor-pointer"
+      } ${hasEpisodes ? "" : "opacity-90"}`}
+    >
+      <Play className={isMobile ? "size-5 fill-current" : "size-4 fill-current"} />
+      <span>
+        {hasEpisodes ? (isMobile ? "Xem Ngay" : "Xem ngay") : "Mở trang xem"}
+      </span>
+    </button>
+  );
+};
 
 const DetailHero = ({
   movie,
@@ -47,51 +171,20 @@ const DetailHero = ({
     ? Number(movie.rating).toFixed(1)
     : "0";
 
-  const detailBadgeText = (() => {
-    if (isTrailer || movieOverride?.mode === "trailer") {
-      return "Trailer";
-    }
+  const detailBadgeText = computeDetailBadgeText({
+    isTrailer,
+    movieOverride,
+    movie,
+    isMovie,
+    epTotal,
+    latestEpisodeNumber,
+  });
 
-    const type = movie?.type || "";
-    const totalEps = movie?.episode_total ? String(movie.episode_total).trim() : "";
-    const currentEps = movie?.episode_current ? String(movie.episode_current).trim() : "";
-    
-    if (isMovie || type === "single" || type === "phimle") {
-      return "Full";
-    } else {
-      // Series, TV Shows, Hoat Hinh
-      const getEpisodeNum = (str) => {
-        if (!str) return null;
-        const match = String(str).match(/(\d+)/);
-        return match ? parseInt(match[1], 10) : null;
-      };
+  const showQuality = Boolean(movie?.quality && movie.quality.toUpperCase() !== "HD");
+  const showLang = Boolean(movie?.lang && movie.lang.toLowerCase() !== "vietsub");
+  const isTrailerOnly = movieOverride?.mode === "trailer" || isTrailer;
+  const hasEpisodes = Boolean(episodes?.length);
 
-      const totalNum = getEpisodeNum(totalEps) || (epTotal > 0 ? epTotal : null);
-      let currNum = getEpisodeNum(currentEps) || (latestEpisodeNumber >= 0 ? latestEpisodeNumber : null);
-      
-      const isCompleted = currentEps.toLowerCase().includes("hoàn tất") || currentEps.toLowerCase().includes("full");
-      if (currNum === null && isCompleted && totalNum !== null) {
-        currNum = totalNum;
-      }
-      
-      if (currNum !== null && totalNum !== null) {
-        return `Tập ${currNum}/${totalNum}`;
-      } else if (currNum !== null) {
-        return `Tập ${currNum}`;
-      } else if (totalNum !== null) {
-        return `Tập ${totalNum}/${totalNum}`;
-      } else {
-        if (isCompleted) {
-          return "Hoàn Tất";
-        } else {
-          return currentEps || "Đang Cập Nhật";
-        }
-      }
-    }
-  })();
-
-  const showQuality = movie?.quality && movie.quality.toUpperCase() !== "HD";
-  const showLang = movie?.lang && movie.lang.toLowerCase() !== "vietsub";
   const heroMovieObj = movie?.name ? movie : (passedMovie || movie);
   const fallbackHeroPoster = getOptimizedImage(
     passedMovie?.poster_url || movie?.poster_url,
@@ -104,6 +197,12 @@ const DetailHero = ({
     fallbackHeroPoster,
     () => setPosterLoaded(true)
   );
+
+  const handleWatchClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    navigate(buildWatchUrl(slug, { server: selectedServer }));
+  };
 
   return (
     <>
@@ -195,50 +294,16 @@ const DetailHero = ({
             ) : null}
 
             {/* Desktop/Laptop+: giữ layout meta như hiện tại */}
-            <div className="hidden lg:flex flex-wrap items-center gap-2 text-xs sm:text-sm text-white font-medium drop-shadow-md">
-              {movie?.year && (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.year}
-                </span>
-              )}
-              <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                {detailBadgeText}
-              </span>
+            <MetadataPills
+              movie={movie}
+              detailBadgeText={detailBadgeText}
+              showQuality={showQuality}
+              showLang={showLang}
+              visibleTags={visibleTags}
+              className="hidden lg:flex flex-wrap items-center gap-2 text-xs sm:text-sm text-white font-medium drop-shadow-md"
+            />
 
-              {showQuality && (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.quality}
-                </span>
-              )}
-              {visibleTags && visibleTags.length > 0 ? (
-                visibleTags.map((tag) => (
-                  <span key={tag} className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {tag}
-                  </span>
-                ))
-              ) : showLang ? (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.lang}
-                </span>
-              ) : null}
-              {movie?.time && (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.time}
-                </span>
-              )}
-              {movie?.country?.length > 0 && (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.country.map((c) => c.name || c).join(", ")}
-                </span>
-              )}
-              {movie?.category?.length > 0 && (
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {movie.category.map((c) => c.name || c).join(", ")}
-                </span>
-              )}
-            </div>
-
-            {/* Mobile/Tablet/iPad: meta nằm trong phần xổ xuống giống ảnh */}
+            {/* Mobile/Tablet/iPad: meta nằm trong phần xổ xuống */}
             <details className="lg:hidden w-full">
               <summary className="flex items-center justify-center gap-2 py-2 text-sm font-semibold text-amber-200 cursor-pointer select-none [&::-webkit-details-marker]:hidden">
                 Thông tin phim
@@ -249,48 +314,14 @@ const DetailHero = ({
                   Tên gốc: <span className="text-white font-semibold">{movie.origin_name}</span>
                 </p>
               ) : null}
-              <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm text-white font-medium">
-                {movie?.year && (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.year}
-                  </span>
-                )}
-                <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                  {detailBadgeText}
-                </span>
-
-                {showQuality && (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.quality}
-                  </span>
-                )}
-                {visibleTags && visibleTags.length > 0 ? (
-                  visibleTags.map((tag) => (
-                    <span key={tag} className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                      {tag}
-                    </span>
-                  ))
-                ) : showLang ? (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.lang}
-                  </span>
-                ) : null}
-                {movie?.time && (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.time}
-                  </span>
-                )}
-                {movie?.country?.length > 0 && (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.country.map((c) => c.name || c).join(", ")}
-                  </span>
-                )}
-                {movie?.category?.length > 0 && (
-                  <span className="rounded-full bg-black/30 backdrop-blur-sm border border-white/10 px-3 py-1">
-                    {movie.category.map((c) => c.name || c).join(", ")}
-                  </span>
-                )}
-              </div>
+              <MetadataPills
+                movie={movie}
+                detailBadgeText={detailBadgeText}
+                showQuality={showQuality}
+                showLang={showLang}
+                visibleTags={visibleTags}
+                className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm text-white font-medium"
+              />
 
               <div className="mt-4 rounded-3xl border border-white/5 bg-slate-900/60 p-5 space-y-3 text-left">
                 <div className="flex items-center gap-3">
@@ -301,7 +332,7 @@ const DetailHero = ({
                 <div
                   className="text-slate-300 leading-relaxed text-[15px]"
                   dangerouslySetInnerHTML={{
-                    __html: sanitizeHtml(movie.content || "Chưa có mô tả."),
+                    __html: sanitizeHtml(movie?.content || "Chưa có mô tả."),
                   }}
                 />
               </div>
@@ -309,34 +340,12 @@ const DetailHero = ({
 
             {/* Desktop Action Group (lg: và lớn hơn) */}
             <div className="hidden lg:flex lg:flex-wrap lg:items-center gap-3 pt-1">
-              {movieOverride?.mode === "trailer" || isTrailer ? (
-                <button
-                  type="button"
-                  disabled
-                  className="inline-flex items-center gap-2 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 px-6 py-3 text-sm font-bold select-none cursor-default relative z-30 shadow-lg shadow-amber-950/20"
-                >
-                  <Film className="size-4 fill-current" />
-                  Trailer
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const serverParam = selectedServer
-                      ? `?server=${encodeURIComponent(selectedServer)}`
-                      : "";
-                    navigate(`/watch/${slug}${serverParam}`);
-                  }}
-                  className={`inline-flex items-center gap-2 rounded-full bg-emerald-500 hover:bg-emerald-400 px-6 py-3 text-sm font-bold text-slate-950 transition hover:-translate-y-[1px] relative z-30 cursor-pointer ${
-                    episodes.length ? "" : "opacity-90"
-                  }`}
-                >
-                  <Play className="size-4 fill-current" />
-                  {episodes.length ? "Xem ngay" : "Mở trang xem"}
-                </button>
-              )}
+              <WatchOrTrailerButton
+                isTrailerOnly={isTrailerOnly}
+                hasEpisodes={hasEpisodes}
+                onWatch={handleWatchClick}
+                variant="desktop"
+              />
 
               <button
                 type="button"
@@ -376,38 +385,16 @@ const DetailHero = ({
               </button>
             </div>
 
-            {/* Mobile & Tablet Action Area (Màn hình dưới lg - Thiết kế theo hình tham khảo) */}
+            {/* Mobile & Tablet Action Area (Màn hình dưới lg) */}
             <div className="flex lg:hidden flex-col gap-3.5 w-full pt-1">
-              {movieOverride?.mode === "trailer" || isTrailer ? (
-                <button
-                  type="button"
-                  disabled
-                  className="w-full flex justify-center items-center gap-2.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 px-6 py-3.5 text-base font-bold select-none cursor-default relative z-30 shadow-lg shadow-amber-950/20"
-                >
-                  <Film className="size-5 fill-current" />
-                  <span>Trailer</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const serverParam = selectedServer
-                      ? `?server=${encodeURIComponent(selectedServer)}`
-                      : "";
-                    navigate(`/watch/${slug}${serverParam}`);
-                  }}
-                  className={`w-full flex justify-center items-center gap-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-slate-950 px-6 py-3.5 text-base font-bold active:scale-[0.98] transition-all cursor-pointer relative z-30 ${
-                    episodes.length ? "" : "opacity-90"
-                  }`}
-                >
-                  <Play className="size-5 fill-current" />
-                  <span>{episodes.length ? "Xem Ngay" : "Mở trang xem"}</span>
-                </button>
-              )}
+              <WatchOrTrailerButton
+                isTrailerOnly={isTrailerOnly}
+                hasEpisodes={hasEpisodes}
+                onWatch={handleWatchClick}
+                variant="mobile"
+              />
 
-              {/* Hàng 3 icon bên dưới: Yêu thích, Chia sẻ và Đánh giá được CĂN GIỮA (center) đều nhau */}
+              {/* Hàng 3 icon bên dưới: Yêu thích, Chia sẻ và Đánh giá */}
               <div className="flex items-center justify-center gap-8 sm:gap-12 w-full pt-1">
                 {/* 1. Nút Yêu thích */}
                 <button
@@ -460,7 +447,7 @@ const DetailHero = ({
                   </ShareButton>
                 </div>
 
-                {/* 3. Nút Đánh giá (Pill xanh cân đối cùng hàng) */}
+                {/* 3. Nút Đánh giá */}
                 <div className="relative z-30 flex items-center justify-center">
                   <button
                     type="button"
@@ -483,7 +470,7 @@ const DetailHero = ({
               ) : null}
             </div>
 
-            {/* Mobile/Tablet/iPad: Tabs dưới 2 nút action */}
+            {/* Mobile/Tablet/iPad: Tabs */}
             <div className="lg:hidden w-full pt-2">
               <div className="flex w-full rounded-xl border border-white/10 bg-slate-900/40 p-1">
                 <button

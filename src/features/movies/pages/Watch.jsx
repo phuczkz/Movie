@@ -10,14 +10,14 @@ import {
   Globe2,
   Info,
 } from "lucide-react";
-import { onSnapshot, doc, increment, setDoc, serverTimestamp, arrayUnion } from "firebase/firestore";
-import { db } from '@/firebase.config.js';
-import { useMovieDetail } from '@/features/movies/hooks/useMovieDetail.js';
-import { useSearchMovies } from '@/features/movies/hooks/useSearchMovies.js';
-import { useWatchProgress } from '@/features/movies/hooks/useWatchProgress.js';
+import { useWatchProgress, MIN_SECONDS_TO_SAVE } from '@/features/movies/hooks/useWatchProgress.js';
 import { useAuth } from '@/features/auth/context/AuthContext.jsx';
 import { useActorsWithTmdbImages } from '@/features/movies/hooks/useActorsWithTmdbImages.js';
+import { useMovieOverride } from '@/features/movies/hooks/useMovieOverride.js';
+import { useTrackMovieView } from '@/features/movies/hooks/useTrackMovieView.js';
+import { useResolvedMovie, normalizeMovieActors } from '@/features/movies/hooks/useResolvedMovie.js';
 import {
+  buildWatchUrl,
   normalizeServerLabel,
   parseEpisodeNumber,
   isLastEpisode,
@@ -32,19 +32,14 @@ import ActorSection from '@/features/movies/components/detail/ActorSection.jsx';
 import SeasonSelector from '@/components/SeasonSelector.jsx';
 import { useSeries } from '@/features/movies/hooks/useSeries.js';
 import { useWatchTogetherRoom } from '@/features/movies/hooks/use-watch-together-room.js';
+import SEO from '@/components/SEO.jsx';
+
 const Comments = lazy(() => import('@/features/movies/components/Comments.jsx'));
 const WatchTogetherModal = lazy(() => import('@/features/movies/components/watch/WatchTogetherModal.jsx'));
 const WatchChat = lazy(() => import('@/features/movies/components/watch/WatchChat.jsx'));
-import SEO from '@/components/SEO.jsx';
 
 const PROVIDER_LABELS = {
   kkphim: "Nguồn 1",
-  nguon2: "Nguồn 2",
-  backup: "Dự phòng",
-};
-
-const PROVIDER_SOURCE_NAMES = {
-  kkphim: "Nguồn chính",
   nguon2: "Nguồn 2",
   backup: "Dự phòng",
 };
@@ -133,14 +128,16 @@ const Watch = () => {
       : 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, currentEpisodeSlug]);
+
   const progressRef = useRef({ currentTime: 0, duration: 0 });
-  const lastSaveRef = useRef(0);
   const failedProvidersRef = useRef(new Set());
   const [deferLoad, setDeferLoad] = useState(false);
   const [mobileTab, setMobileTab] = useState("episodes");
 
   // Prevent duplicate rendering on mobile by tracking desktop state
-  const [isDesktop, setIsDesktop] = useState(typeof window !== "undefined" ? window.innerWidth >= 1280 : true);
+  const [isDesktop, setIsDesktop] = useState(
+    typeof window !== "undefined" ? window.innerWidth >= 1280 : true
+  );
 
   useEffect(() => {
     const handleResize = () => setIsDesktop(window.innerWidth >= 1280);
@@ -153,29 +150,30 @@ const Watch = () => {
     return () => clearTimeout(timer);
   }, []);
 
-  const metaRef = useRef({ slug: null, name: null, episodeNumber: null, server: null, movieName: null, posterUrl: null });
-  const [movieOverride, setMovieOverride] = useState(null);
+  const metaRef = useRef({
+    slug: null,
+    name: null,
+    episodeNumber: null,
+    server: null,
+    movieName: null,
+    posterUrl: null,
+  });
 
-  useEffect(() => {
-    if (!db || !slug) return;
-    return onSnapshot(doc(db, "movieOverrides", slug), (snap) => {
-      setMovieOverride(snap.exists() ? snap.data() : { mode: "full" });
-    }, (err) => {
-      console.warn("MovieOverride error:", err);
-      setMovieOverride({ mode: "full" });
-    });
-  }, [slug]);
+  const movieOverride = useMovieOverride(slug);
 
   const roomId = params.get("room") || null;
-  const setRoomId = useCallback((newId) => {
-    const nextParams = new URLSearchParams(params);
-    if (newId) {
-      nextParams.set("room", newId);
-    } else {
-      nextParams.delete("room");
-    }
-    setParams(nextParams, { replace: true });
-  }, [params, setParams]);
+  const setRoomId = useCallback(
+    (newId) => {
+      const nextParams = new URLSearchParams(params);
+      if (newId) {
+        nextParams.set("room", newId);
+      } else {
+        nextParams.delete("room");
+      }
+      setParams(nextParams, { replace: true });
+    },
+    [params, setParams]
+  );
 
   const [isWatchTogetherModalOpen, setIsWatchTogetherModalOpen] = useState(false);
   const [player, setPlayer] = useState(null);
@@ -184,78 +182,103 @@ const Watch = () => {
   const selectedServerParam = params.get("server");
   const selectedProviderParam = normalizeProviderParam(params.get("provider"));
 
-  const [autoProviderState, setAutoProviderState] = useState({ key: "", provider: null, notice: "" });
-  const { data, isLoading } = useMovieDetail(slug);
+  const [autoProviderState, setAutoProviderState] = useState({
+    key: "",
+    provider: null,
+    notice: "",
+  });
+
+  const {
+    data,
+    baseMovie,
+    baseEpisodes,
+    isTmdb,
+    needsAltSearch,
+    loadingAlts,
+    bestAltMatch,
+    altSlug,
+    altDetail,
+    loadingAltDetail,
+    isLoading,
+  } = useResolvedMovie(slug);
+
   const { groups, currentSeason, nextSeason, isSeries } = useSeries(data?.movie);
-
-  const { movie: baseMovie, episodes: baseEpisodes = [] } = data || {};
-  const isTmdb = baseMovie?.slug?.startsWith("tmdb-");
-
-  const needsAltSearch = isTmdb && (!baseEpisodes || baseEpisodes.length < 1);
-  const { data: altResults = [], isLoading: loadingAlts } = useSearchMovies(needsAltSearch ? baseMovie?.name : "");
-
-  const bestAltMatch = useMemo(() => {
-    if (!isTmdb || loadingAlts) return null;
-    const normalized = (text) => (text || "").toLowerCase().trim();
-    const namesToMatch = [baseMovie?.name, baseMovie?.origin_name].flatMap(n => n ? [normalized(n)] : []);
-    const targetYear = baseMovie?.year;
-    return altResults.find((m) => {
-      const nameHit = namesToMatch.includes(normalized(m.name)) || namesToMatch.includes(normalized(m.origin_name));
-      const yearHit = targetYear && m.year ? String(m.year) === String(targetYear) : true;
-      return nameHit && yearHit;
-    });
-  }, [altResults, baseMovie, isTmdb, loadingAlts]);
-
-  const altSlug = bestAltMatch?.slug;
-  const { data: altDetail, isLoading: loadingAltDetail } = useMovieDetail(altSlug && altSlug !== slug ? altSlug : null);
 
   const movie = !isTmdb || !loadingAlts || bestAltMatch ? bestAltMatch || baseMovie : null;
   const episodes = altDetail?.episodes?.length ? altDetail.episodes : baseEpisodes;
 
   // Comprehensive loading state to prevent flickering during TMDB alternative search
-  const isReallyLoading = isLoading || (needsAltSearch && loadingAlts) || (altSlug && altSlug !== slug && loadingAltDetail);
+  const isReallyLoading =
+    isLoading ||
+    (needsAltSearch && loadingAlts) ||
+    (altSlug && altSlug !== slug && loadingAltDetail);
   const isNoMovie = !isLoading && !baseMovie && !loadingAlts;
 
   const serverGroups = useMemo(() => {
-    const groups = {};
+    const result = {};
     (Array.isArray(episodes) ? episodes : []).forEach((ep) => {
       if (!ep) return;
       const label = normalizeServerLabel(ep.server_name);
-      groups[label] = groups[label] || [];
-      groups[label].push(ep);
+      result[label] = result[label] || [];
+      result[label].push(ep);
     });
-    return groups;
+    return result;
   }, [episodes]);
 
-  const preferredServer = serverGroups.Vietsub?.length ? "Vietsub" : serverGroups["Thuyết Minh"]?.length ? "Thuyết Minh" : serverGroups["Lồng Tiếng"]?.length ? "Lồng Tiếng" : Object.keys(serverGroups)[0];
-  const displayEpisodes = useMemo(() => serverGroups[preferredServer] || episodes, [serverGroups, preferredServer, episodes]);
+  const preferredServer = serverGroups.Vietsub?.length
+    ? "Vietsub"
+    : serverGroups["Thuyết Minh"]?.length
+      ? "Thuyết Minh"
+      : serverGroups["Lồng Tiếng"]?.length
+        ? "Lồng Tiếng"
+        : Object.keys(serverGroups)[0];
+  const displayEpisodes = useMemo(
+    () => serverGroups[preferredServer] || episodes,
+    [serverGroups, preferredServer, episodes]
+  );
   const requestedServer = normalizeServerLabel(selectedServerParam);
-  const activeServer = requestedServer && serverGroups[requestedServer]?.length ? requestedServer : preferredServer;
-  const episodesForServer = sortEpisodes(serverGroups[activeServer] || []);
+  const activeServer =
+    requestedServer && serverGroups[requestedServer]?.length
+      ? requestedServer
+      : preferredServer;
+  const episodesForServer = useMemo(
+    () => sortEpisodes(serverGroups[activeServer] || []),
+    [serverGroups, activeServer]
+  );
 
-  const activeEpisode = episodesForServer.find((ep) => ep.slug === selectedEpisode) || episodesForServer[0] || null;
+  const activeEpisode =
+    episodesForServer.find((ep) => ep.slug === selectedEpisode) ||
+    episodesForServer[0] ||
+    null;
   const playbackScopeKey = `${slug || ""}__${activeServer || ""}__${activeEpisode?.slug || ""}`;
 
-  const autoProviderOverride = autoProviderState.key === playbackScopeKey ? autoProviderState.provider : null;
-  const autoProviderNotice = autoProviderState.key === playbackScopeKey ? autoProviderState.notice : "";
-  const episodeProviders = buildEpisodeProviders(activeEpisode);
+  const autoProviderOverride =
+    autoProviderState.key === playbackScopeKey ? autoProviderState.provider : null;
+  const autoProviderNotice =
+    autoProviderState.key === playbackScopeKey ? autoProviderState.notice : "";
+  const episodeProviders = useMemo(
+    () => buildEpisodeProviders(activeEpisode),
+    [activeEpisode]
+  );
 
-  const [toastMessage, setToastMessage] = useState("");
-
+  // Auto-dismiss failover toast after 3s without synchronous setState inside useEffect
   useEffect(() => {
-    if (autoProviderNotice) {
-      setToastMessage(autoProviderNotice);
-      const timer = setTimeout(() => {
-        setToastMessage("");
-      }, 3000);
-      return () => clearTimeout(timer);
-    }
-  }, [autoProviderNotice]);
+    if (!autoProviderNotice) return;
+    const timer = setTimeout(() => {
+      setAutoProviderState((prev) =>
+        prev.key === playbackScopeKey && prev.notice ? { ...prev, notice: "" } : prev
+      );
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [autoProviderNotice, playbackScopeKey]);
 
   const prevScopeKeyRef = useRef(playbackScopeKey);
   const prevProviderRef = useRef(selectedProviderParam);
   useEffect(() => {
-    if (playbackScopeKey !== prevScopeKeyRef.current || selectedProviderParam !== prevProviderRef.current) {
+    if (
+      playbackScopeKey !== prevScopeKeyRef.current ||
+      selectedProviderParam !== prevProviderRef.current
+    ) {
       prevScopeKeyRef.current = playbackScopeKey;
       prevProviderRef.current = selectedProviderParam;
       failedProvidersRef.current.clear();
@@ -263,11 +286,13 @@ const Watch = () => {
   }, [playbackScopeKey, selectedProviderParam]);
 
   // Providers có link m3u8 thực sự (không tính embed) — dùng cho auto-failover giữa các nguồn m3u8
-  const m3u8Providers = Object.entries(episodeProviders).flatMap(
-    ([k, v]) => (v?.link && v?.kind !== "embed") ? [k] : []
+  const m3u8Providers = Object.entries(episodeProviders).flatMap(([k, v]) =>
+    v?.link && v?.kind !== "embed" ? [k] : []
   );
-  // Tất cả providers kể cả embed — hiển thị trên UI cho người dùng chứ
-  const availableProviders = Object.entries(episodeProviders).flatMap(([k, v]) => v?.link ? [k] : []);
+  // Tất cả providers kể cả embed — hiển thị trên UI cho người dùng
+  const availableProviders = Object.entries(episodeProviders).flatMap(([k, v]) =>
+    v?.link ? [k] : []
+  );
   // preferredProvider ưu tiên theo _preferredProvider của tập, nếu không có thì lấy m3u8 đầu tiên hoặc provider đầu tiên có sẵn
   const preferredProvider =
     (activeEpisode?._preferredProvider && episodeProviders[activeEpisode._preferredProvider]?.link
@@ -276,86 +301,110 @@ const Watch = () => {
     m3u8Providers[0] ||
     availableProviders[0] ||
     null;
-  const activeProvider = (selectedProviderParam && episodeProviders[selectedProviderParam]?.link ? selectedProviderParam : null) || (autoProviderOverride && episodeProviders[autoProviderOverride]?.link ? autoProviderOverride : null) || preferredProvider;
+  const activeProvider =
+    (selectedProviderParam && episodeProviders[selectedProviderParam]?.link
+      ? selectedProviderParam
+      : null) ||
+    (autoProviderOverride && episodeProviders[autoProviderOverride]?.link
+      ? autoProviderOverride
+      : null) ||
+    preferredProvider;
   const activeProviderLabel = PROVIDER_LABELS[activeProvider] || "Mặc định";
+
+  const activeProviderRef = useRef(activeProvider);
+  useEffect(() => {
+    activeProviderRef.current = activeProvider;
+  }, [activeProvider]);
 
   // Nếu provider hiện tại là nguồn embed, trả về link embed để PlayerSection dùng iframe.
   // Nếu là m3u8, phát trực tiếp qua ArtPlayer + HLS.js.
   const activeProviderData = activeProvider ? episodeProviders[activeProvider] : null;
   const activeSource = activeProviderData?.link
     ? activeProviderData.link
-    : (activeEpisode?.link_m3u8 && !activeEpisode.link_m3u8.includes("iframe") && !activeEpisode.link_m3u8.includes("embed")
+    : activeEpisode?.link_m3u8 &&
+        !activeEpisode.link_m3u8.includes("iframe") &&
+        !activeEpisode.link_m3u8.includes("embed")
       ? activeEpisode.link_m3u8
-      : "");
+      : "";
 
-  const currentIndex = activeEpisode ? episodesForServer.findIndex((ep) => ep.slug === activeEpisode.slug) : -1;
-  const nextEpisode = currentIndex >= 0 ? episodesForServer[currentIndex + 1] || null : null;
+  const currentIndex = activeEpisode
+    ? episodesForServer.findIndex((ep) => ep.slug === activeEpisode.slug)
+    : -1;
+  const nextEpisode =
+    currentIndex >= 0 ? episodesForServer[currentIndex + 1] || null : null;
 
-  const handleProviderChange = useCallback((provider) => {
-    const nextParams = new URLSearchParams(params);
-    if (provider === "auto") {
-      nextParams.delete("provider");
+  const handleProviderChange = useCallback(
+    (provider) => {
+      const nextParams = new URLSearchParams(params);
+      if (provider === "auto") {
+        nextParams.delete("provider");
+      } else {
+        nextParams.set("provider", provider);
+      }
       setAutoProviderState({ key: playbackScopeKey, provider: null, notice: "" });
       failedProvidersRef.current.clear();
-    } else {
-      nextParams.set("provider", provider);
-      setAutoProviderState({ key: playbackScopeKey, provider: null, notice: "" });
-      failedProvidersRef.current.clear();
-    }
-    setParams(nextParams, { replace: true });
-  }, [params, playbackScopeKey, setParams, setAutoProviderState]);
+      setParams(nextParams, { replace: true });
+    },
+    [params, playbackScopeKey, setParams]
+  );
 
   const handlePlaybackIssue = useCallback(() => {
-    if (!activeProvider) return;
+    const currentProvider = activeProviderRef.current;
+    if (!currentProvider) return;
 
-    // Mark the current provider as failed
-    failedProvidersRef.current.add(activeProvider);
+    // Mark the current provider as failed using ref so rapid calls don't re-fail the same provider
+    failedProvidersRef.current.add(currentProvider);
 
-    // Find another provider that hasn't failed yet
     const fallbackProvider = availableProviders.find(
-      p => p !== activeProvider && !failedProvidersRef.current.has(p) && episodeProviders[p]?.link
+      (p) =>
+        p !== currentProvider &&
+        !failedProvidersRef.current.has(p) &&
+        episodeProviders[p]?.link
     );
 
-    // If there's a fallback provider, update URL/params accordingly
     if (fallbackProvider) {
-      const nextParams = new URLSearchParams(params);
-      nextParams.delete("provider");
-      setParams(nextParams, { replace: true });
+      activeProviderRef.current = fallbackProvider;
+      if (params.has("provider")) {
+        const nextParams = new URLSearchParams(params);
+        nextParams.delete("provider");
+        setParams(nextParams, { replace: true });
+      }
     }
 
     setAutoProviderState((prev) => {
-      if (prev.key === playbackScopeKey && prev.notice) return prev;
-
-      // If a working fallback provider is found
       if (fallbackProvider) {
         const fallbackLabel = PROVIDER_LABELS[fallbackProvider] || fallbackProvider;
         return {
           key: playbackScopeKey,
           provider: fallbackProvider,
-          notice: `Nguồn phát gặp sự cố. Đã tự động chuyển sang ${fallbackLabel}.`
+          notice: `Nguồn phát gặp sự cố. Đã tự động chuyển sang ${fallbackLabel}.`,
         };
       }
 
-      // Absolutely no sources work
       return {
         key: playbackScopeKey,
-        provider: prev.provider || null,
-        notice: `Server lưu trữ video đang gặp vấn đề hoặc quá tải. Vui lòng quay lại sau.`
+        provider: prev.key === playbackScopeKey ? prev.provider : null,
+        notice: "Server lưu trữ video đang gặp vấn đề hoặc quá tải. Vui lòng quay lại sau.",
       };
     });
-  }, [activeProvider, availableProviders, episodeProviders, playbackScopeKey, setAutoProviderState, params, setParams]);
+  }, [availableProviders, episodeProviders, playbackScopeKey, params, setParams]);
 
-  const handleServerChange = useCallback((serverLabel) => {
-    const targetLabel = normalizeServerLabel(serverLabel);
-    if (!targetLabel || targetLabel === activeServer) return;
-    const candidates = sortEpisodes(serverGroups[targetLabel] || []);
-    if (!candidates.length) return;
-    const nextSlug = (candidates.find(ep => ep.slug === params.get("episode")) || candidates[0]).slug;
-    const nextParams = new URLSearchParams(params);
-    nextParams.set("server", targetLabel);
-    nextParams.set("episode", nextSlug);
-    setParams(nextParams, { replace: true });
-  }, [activeServer, serverGroups, params, setParams]);
+  const handleServerChange = useCallback(
+    (serverLabel) => {
+      const targetLabel = normalizeServerLabel(serverLabel);
+      if (!targetLabel || targetLabel === activeServer) return;
+      const candidates = sortEpisodes(serverGroups[targetLabel] || []);
+      if (!candidates.length) return;
+      const nextSlug = (
+        candidates.find((ep) => ep.slug === params.get("episode")) || candidates[0]
+      ).slug;
+      const nextParams = new URLSearchParams(params);
+      nextParams.set("server", targetLabel);
+      nextParams.set("episode", nextSlug);
+      setParams(nextParams, { replace: true });
+    },
+    [activeServer, serverGroups, params, setParams]
+  );
 
   const isFirstEpisodeMountRef = useRef(true);
   useEffect(() => {
@@ -397,23 +446,24 @@ const Watch = () => {
     prevRoomIdRef.current = roomId;
   }, [roomId]);
 
-  const onTimeUpdate = useCallback((currentTime, duration) => {
-    progressRef.current = { currentTime, duration };
-    if (!user || !slug || !activeEpisode) return;
-    const now = Date.now();
-    if (now - lastSaveRef.current < 5000) return;
-    lastSaveRef.current = now;
-    saveProgress(slug, {
-      episodeSlug: activeEpisode.slug || activeEpisode.name,
-      episodeName: activeEpisode.name,
-      episodeNumber: parseEpisodeNumber(activeEpisode.name || activeEpisode.slug),
-      server: activeServer || null,
-      currentTime, duration,
-      movieName: movie?.name,
-      seasonNumber: currentSeason,
-      posterUrl: movie?.poster_url || movie?.thumb_url || movie?.backdrop_url,
-    });
-  }, [user, slug, activeEpisode, activeServer, saveProgress, movie, currentSeason]);
+  const onTimeUpdate = useCallback(
+    (currentTime, duration) => {
+      progressRef.current = { currentTime, duration };
+      if (!user || !slug || !activeEpisode) return;
+      saveProgress(slug, {
+        episodeSlug: activeEpisode.slug || activeEpisode.name,
+        episodeName: activeEpisode.name,
+        episodeNumber: parseEpisodeNumber(activeEpisode.name || activeEpisode.slug),
+        server: activeServer || null,
+        currentTime,
+        duration,
+        movieName: movie?.name,
+        seasonNumber: currentSeason,
+        posterUrl: movie?.poster_url || movie?.thumb_url || movie?.backdrop_url,
+      });
+    },
+    [user, slug, activeEpisode, activeServer, saveProgress, movie, currentSeason]
+  );
 
   useEffect(() => {
     if (activeEpisode) {
@@ -428,136 +478,139 @@ const Watch = () => {
     }
   }, [activeEpisode, activeServer, movie]);
 
-  useEffect(() => {
-    const currentProgressRef = progressRef;
-    const currentMetaRef = metaRef;
-    return () => {
+  const flushWatchProgress = useCallback(
+    (skipCleanup = false) => {
       if (!user || !slug) return;
-      const { currentTime, duration } = currentProgressRef.current;
-      const m = currentMetaRef.current;
-      if (currentTime > 10) forceSave(slug, { ...m, episodeSlug: m.slug, episodeName: m.name, currentTime, duration });
+      const { currentTime, duration } = progressRef.current;
+      const m = metaRef.current;
+      if (currentTime >= MIN_SECONDS_TO_SAVE) {
+        forceSave(
+          slug,
+          { ...m, episodeSlug: m.slug, episodeName: m.name, currentTime, duration },
+          { skipCleanup }
+        );
+      }
+    },
+    [user, slug, forceSave]
+  );
+
+  useEffect(() => {
+    const handlePageHide = () => flushWatchProgress(true);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushWatchProgress(true);
+      }
     };
-  }, [user, slug, forceSave]);
+
+    window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      flushWatchProgress(false);
+    };
+  }, [flushWatchProgress]);
 
   useEffect(() => {
     if (!episodesForServer.length) return;
     const nextParams = new URLSearchParams(params);
     let changed = false;
-    if (activeServer && params.get("server") !== activeServer) { nextParams.set("server", activeServer); changed = true; }
-    if (!episodesForServer.some(ep => ep.slug === params.get("episode"))) { nextParams.set("episode", episodesForServer[0].slug); changed = true; }
+    if (activeServer && params.get("server") !== activeServer) {
+      nextParams.set("server", activeServer);
+      changed = true;
+    }
+    if (!episodesForServer.some((ep) => ep.slug === params.get("episode"))) {
+      nextParams.set("episode", episodesForServer[0].slug);
+      changed = true;
+    }
     if (changed) setParams(nextParams, { replace: true });
   }, [episodesForServer, activeServer, params, setParams]);
 
-  const trackedViewSlugRef = useRef(null);
-  useEffect(() => {
-    if (!slug || !db || authLoading || !movie?.name) return;
-    if (trackedViewSlugRef.current === slug) return;
-    trackedViewSlugRef.current = slug;
+  useTrackMovieView(slug, movie, user, authLoading);
 
-    const updateData = {
-      slug,
-      name: movie?.name || movie?.title || slug,
-      poster: movie?.poster_url || movie?.thumb_url || "",
-      views: increment(1),
-      lastViewedAt: serverTimestamp(),
-    };
-
-    if (user?.uid) {
-      updateData.userIds = arrayUnion(user.uid);
-    }
-
-    setDoc(doc(db, "movieViews", slug), updateData, { merge: true })
-      .catch(err => console.warn("[ViewTracking] Error updating views:", err));
-  }, [slug, movie, user, authLoading]);
-
-  const actors = useMemo(() => {
-    const baseActors = baseMovie?.slug?.startsWith("tmdb-") ? baseMovie?.actor : null;
-    const pools = [baseActors, movie?.actor, movie?.actors, movie?.cast, movie?.origin?.actor, movie?.origin?.actors, movie?.origin?.cast];
-    const collect = pools.flatMap((item) => {
-      if (!item) return [];
-      if (Array.isArray(item)) return item;
-      if (typeof item === "string") return item.split(/[,/|]/);
-      return [];
-    });
-    const normalized = collect.flatMap((entry) => {
-      if (!entry) return [];
-      let item = null;
-      if (typeof entry === "string") {
-        item = { id: null, name: entry.trim(), image: null };
-      } else if (typeof entry === "object") {
-        item = {
-          id: entry.id || entry.tmdb_id || entry.person_id || null,
-          name: String(entry.name || entry.full_name || entry.title || "").trim(),
-          image: entry.avatar || entry.image || entry.profile_path || entry.photo || entry.thumbnail || null,
-        };
-      }
-      return (item && item.name) ? [item] : [];
-    });
-    const seen = new Set();
-    return normalized.filter((item) => {
-      if (seen.has(item.name)) return false;
-      seen.add(item.name);
-      return true;
-    });
-  }, [movie, baseMovie]);
+  const actors = useMemo(
+    () => normalizeMovieActors(movie, baseMovie),
+    [movie, baseMovie]
+  );
 
   const { data: actorsWithImages = actors } = useActorsWithTmdbImages(actors, {
     enabled: (!isDesktop && mobileTab === "actors") || (isDesktop && sidebarTab === "info"),
   });
 
   // 1. Initial Loading State
-  if (isReallyLoading || (!deferLoad && !movie)) return (
-    <div className="min-h-[70vh] flex flex-col items-center justify-center relative overflow-hidden">
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(16,185,129,0.03),transparent_50%)]" />
-      <div className="relative z-10 flex flex-col items-center gap-6">
-        <div className="loader-orbit loader-orbit-lg"></div>
-        {/* Loading text removed for minimalist feel */}
-      </div>
-    </div>
-  );
-
-  // 2. Not Found State
-  if (isNoMovie || (!movie && !isReallyLoading)) return (
-    <div className="min-h-[80vh] flex flex-col items-center justify-center gap-6 text-center px-6">
-      <div className="size-20 rounded-3xl bg-slate-900 border border-white/5 flex items-center justify-center shadow-2xl">
-        <Globe2 className="size-10 text-slate-500" />
-      </div>
-      <div className="space-y-2">
-        <h2 className="text-2xl font-bold text-white">Không tìm thấy phim</h2>
-        <p className="text-slate-400 max-w-md mx-auto">Vui lòng kiểm tra lại đường dẫn hoặc quay lại trang chủ để tìm kiếm những bộ phim khác.</p>
-      </div>
-      <Link to="/" className="px-8 py-3 bg-emerald-500 hover:bg-emerald-600 text-white rounded-2xl font-bold transition-all shadow-lg shadow-emerald-500/20">
-        Quay lại trang chủ
-      </Link>
-    </div>
-  );
-
-  // 3. No Sources State (After all fallbacks failed)
-  if (!episodes.length && !isReallyLoading) return (
-    <div className="min-h-[70vh] flex flex-col items-center justify-center gap-6 text-center px-6">
-      <div className="size-20 rounded-3xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shadow-2xl">
-        <Info className="size-10 text-amber-500" />
-      </div>
-      <div className="space-y-3">
-        <p className="text-white font-bold text-xl">{isTmdb ? "Dữ liệu nguồn phim đang gặp sự cố" : "Phim này chưa có nguồn phát"}</p>
-        <div className="pt-4">
-          <Link to={`/movie/${slug}`} state={{ movie }} className="inline-flex items-center gap-2 text-emerald-400 hover:text-emerald-300 font-bold group transition-all">
-            <Info className="size-5 group-hover:scale-110 transition-transform" />
-            Quay lại trang chi tiết
-          </Link>
+  if (isReallyLoading || (!deferLoad && !movie)) {
+    return (
+      <div className="min-h-[70vh] flex flex-col items-center justify-center relative overflow-hidden">
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(16,185,129,0.03),transparent_50%)]" />
+        <div className="relative z-10 flex flex-col items-center gap-6">
+          <div className="loader-orbit loader-orbit-lg"></div>
         </div>
       </div>
-    </div>
-  );
+    );
+  }
 
-  const countryText = (movie?.country || []).map(c => c.name || c).join(", ");
-  const categoriesText = (movie?.category || []).map(c => c.name || c).join(", ");
+  // 2. Not Found State
+  if (isNoMovie || (!movie && !isReallyLoading)) {
+    return (
+      <div className="min-h-[80vh] flex flex-col items-center justify-center gap-6 text-center px-6">
+        <div className="size-20 rounded-3xl bg-slate-900 border border-white/5 flex items-center justify-center shadow-2xl">
+          <Globe2 className="size-10 text-slate-500" />
+        </div>
+        <div className="space-y-2">
+          <h2 className="text-2xl font-bold text-white">Không tìm thấy phim</h2>
+          <p className="text-slate-400 max-w-md mx-auto">
+            Vui lòng kiểm tra lại đường dẫn hoặc quay lại trang chủ để tìm kiếm những bộ phim khác.
+          </p>
+        </div>
+        <Link
+          to="/"
+          className="px-8 py-3 bg-emerald-500 hover:bg-emerald-600 text-white rounded-2xl font-bold transition-all shadow-lg shadow-emerald-500/20"
+        >
+          Quay lại trang chủ
+        </Link>
+      </div>
+    );
+  }
+
+  // 3. No Sources State (After all fallbacks failed)
+  if (!episodes.length && !isReallyLoading) {
+    return (
+      <div className="min-h-[70vh] flex flex-col items-center justify-center gap-6 text-center px-6">
+        <div className="size-20 rounded-3xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shadow-2xl">
+          <Info className="size-10 text-amber-500" />
+        </div>
+        <div className="space-y-3">
+          <p className="text-white font-bold text-xl">
+            {isTmdb ? "Dữ liệu nguồn phim đang gặp sự cố" : "Phim này chưa có nguồn phát"}
+          </p>
+          <div className="pt-4">
+            <Link
+              to={`/movie/${slug}`}
+              state={{ movie }}
+              className="inline-flex items-center gap-2 text-emerald-400 hover:text-emerald-300 font-bold group transition-all"
+            >
+              <Info className="size-5 group-hover:scale-110 transition-transform" />
+              Quay lại trang chi tiết
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const countryText = (movie?.country || []).map((c) => c.name || c).join(", ");
+  const categoriesText = (movie?.category || []).map((c) => c.name || c).join(", ");
 
   return (
     <div className="space-y-8 pb-12">
       <SEO
-        title={`${movie?.name || movie?.title || 'Đang tải...'}${activeEpisode?.name ? ' - ' + activeEpisode.name : ''}`}
-        description={movie?.content ? movie.content.replace(/<[^>]*>?/gm, '').substring(0, 160) : undefined}
+        title={`${movie?.name || movie?.title || "Đang tải..."}${activeEpisode?.name ? ` - ${activeEpisode.name}` : ""}`}
+        description={
+          movie?.content
+            ? movie.content.replace(/<[^>]*>?/gm, "").substring(0, 160)
+            : undefined
+        }
         image={movie?.poster_url || movie?.thumb_url || movie?.backdrop_url}
         type="video.other"
       />
@@ -576,30 +629,43 @@ const Watch = () => {
       )}
 
       {/* Toast Notification */}
-      {toastMessage && (
+      {autoProviderNotice && (
         <div className="fixed top-24 right-4 z-50 animate-in slide-in-from-right-8 fade-in duration-300">
           <div className="bg-amber-500/90 text-slate-950 font-bold px-4 py-2.5 rounded-xl shadow-lg border border-amber-400/20 text-sm max-w-[300px] backdrop-blur-md">
-            {toastMessage}
+            {autoProviderNotice}
           </div>
         </div>
       )}
 
       {/* Main Content Layout */}
       <div className="grid gap-8 items-start transition-all duration-500 xl:grid-cols-[1fr,380px] 2xl:grid-cols-[1fr,420px]">
-
         {/* Left Column: Player & Main Content */}
         <div className="w-full space-y-8 min-w-0">
           <PlayerSection
-            playerRef={playerRef} movieOverride={movieOverride} activeSource={activeSource} movie={movie}
-            activeEpisode={activeEpisode} episodes={displayEpisodes} activeServer={activeServer} activeProviderLabel={activeProviderLabel}
+            playerRef={playerRef}
+            movieOverride={movieOverride}
+            activeSource={activeSource}
+            movie={movie}
+            activeEpisode={activeEpisode}
+            episodes={displayEpisodes}
+            activeServer={activeServer}
+            activeProviderLabel={activeProviderLabel}
             onNextEpisode={
               nextEpisode
-                ? () => navigate(`/watch/${slug}?episode=${nextEpisode.slug}&server=${activeServer}${selectedProviderParam ? `&provider=${selectedProviderParam}` : ""}`)
-                : (isLastEpisode(activeEpisode, movie) && nextSeason)
-                  ? () => navigate(`/watch/${nextSeason.slug}?episode=1`)
+                ? () =>
+                    navigate(
+                      buildWatchUrl(slug, {
+                        episodeSlug: nextEpisode.slug,
+                        server: activeServer,
+                        provider: selectedProviderParam,
+                      })
+                    )
+                : isLastEpisode(activeEpisode, movie) && nextSeason
+                  ? () => navigate(buildWatchUrl(nextSeason.slug, { episodeSlug: "1" }))
                   : null
             }
-            onTimeUpdate={onTimeUpdate} initialTime={initialTime}
+            onTimeUpdate={onTimeUpdate}
+            initialTime={initialTime}
             onPlaybackIssue={handlePlaybackIssue}
             nextSeason={nextSeason}
             isLastEpisodeOfSeason={isLastEpisode(activeEpisode, movie)}
@@ -608,7 +674,12 @@ const Watch = () => {
           />
 
           <div className="flex xl:hidden items-center justify-between w-full">
-            <WatchMobileTabs activeTab={mobileTab} onTabChange={setMobileTab} hasRoom={Boolean(roomId)} unreadCount={unreadCount} />
+            <WatchMobileTabs
+              activeTab={mobileTab}
+              onTabChange={setMobileTab}
+              hasRoom={Boolean(roomId)}
+              unreadCount={unreadCount}
+            />
           </div>
 
           {/* Desktop: always show all sections below player */}
@@ -616,16 +687,19 @@ const Watch = () => {
             <div className="hidden xl:block space-y-[14px]">
               {isSeries && (
                 <div className="pb-4">
-                  <SeasonSelector
-                    groups={groups}
-                    currentSeason={currentSeason}
-                  />
+                  <SeasonSelector groups={groups} currentSeason={currentSeason} />
                 </div>
               )}
               <WatchEpisodeGrid
-                serverGroups={serverGroups} activeServer={activeServer} handleServerChange={handleServerChange}
-                episodesForServer={episodesForServer} activeEpisode={activeEpisode} slug={slug}
-                activeProvider={activeProvider} handleProviderChange={handleProviderChange} availableProviders={availableProviders}
+                serverGroups={serverGroups}
+                activeServer={activeServer}
+                handleServerChange={handleServerChange}
+                episodesForServer={episodesForServer}
+                activeEpisode={activeEpisode}
+                slug={slug}
+                activeProvider={activeProvider}
+                handleProviderChange={handleProviderChange}
+                availableProviders={availableProviders}
               />
               {movie?.slug && (
                 <Suspense fallback={<div className="text-slate-400 text-sm">Đang tải bình luận...</div>}>
@@ -642,16 +716,19 @@ const Watch = () => {
                 <>
                   {isSeries && (
                     <div className="pb-4">
-                      <SeasonSelector
-                        groups={groups}
-                        currentSeason={currentSeason}
-                      />
+                      <SeasonSelector groups={groups} currentSeason={currentSeason} />
                     </div>
                   )}
                   <WatchEpisodeGrid
-                    serverGroups={serverGroups} activeServer={activeServer} handleServerChange={handleServerChange}
-                    episodesForServer={episodesForServer} activeEpisode={activeEpisode} slug={slug}
-                    activeProvider={activeProvider} handleProviderChange={handleProviderChange} availableProviders={availableProviders}
+                    serverGroups={serverGroups}
+                    activeServer={activeServer}
+                    handleServerChange={handleServerChange}
+                    episodesForServer={episodesForServer}
+                    activeEpisode={activeEpisode}
+                    slug={slug}
+                    activeProvider={activeProvider}
+                    handleProviderChange={handleProviderChange}
+                    availableProviders={availableProviders}
                   />
                   {movie?.slug && (
                     <Suspense fallback={<div className="text-slate-400 text-sm">Đang tải bình luận...</div>}>
@@ -663,14 +740,17 @@ const Watch = () => {
 
               {mobileTab === "info" && (
                 <div className="flex flex-col gap-6">
-                  <WatchSidebar movie={movie} episodes={displayEpisodes} countryText={countryText} categoriesText={categoriesText} />
+                  <WatchSidebar
+                    movie={movie}
+                    episodes={displayEpisodes}
+                    countryText={countryText}
+                    categoriesText={categoriesText}
+                  />
                   <div className="border-t border-white/10 pt-4 mt-2">
                     <ActorSection actorsWithImages={actorsWithImages} isMobile={true} />
                   </div>
                 </div>
               )}
-
-
 
               <div className={mobileTab === "watch_together" ? "block" : "hidden"}>
                 <Suspense fallback={<div className="text-slate-400 text-sm p-4">Đang tải...</div>}>
@@ -680,7 +760,7 @@ const Watch = () => {
                         roomId={roomId}
                         roomHostId={roomData?.hostUid}
                         onInfoClick={isHost ? () => setIsWatchTogetherModalOpen(true) : undefined}
-                        isActive={mobileTab === "watch_together" || isDesktop}
+                        isActive={mobileTab === "watch_together"}
                         onUnreadChange={setUnreadCount}
                       />
                     </div>
@@ -711,20 +791,22 @@ const Watch = () => {
               <button
                 type="button"
                 onClick={() => setSidebarTab("info")}
-                className={`pb-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 ${sidebarTab === "info"
-                  ? "border-emerald-500 text-emerald-400"
-                  : "border-transparent text-slate-400 hover:text-slate-200"
-                  }`}
+                className={`pb-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 ${
+                  sidebarTab === "info"
+                    ? "border-emerald-500 text-emerald-400"
+                    : "border-transparent text-slate-400 hover:text-slate-200"
+                }`}
               >
                 Thông tin phim
               </button>
               <button
                 type="button"
                 onClick={() => setSidebarTab("watch_together")}
-                className={`relative pb-2.5 text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-1.5 border-b-2 ${sidebarTab === "watch_together"
-                  ? "border-emerald-500 text-emerald-400"
-                  : "border-transparent text-slate-400 hover:text-slate-200"
-                  } ${sidebarTab !== "watch_together" && roomId ? "text-emerald-400" : ""}`}
+                className={`relative pb-2.5 text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-1.5 border-b-2 ${
+                  sidebarTab === "watch_together"
+                    ? "border-emerald-500 text-emerald-400"
+                    : "border-transparent text-slate-400 hover:text-slate-200"
+                } ${sidebarTab !== "watch_together" && roomId ? "text-emerald-400" : ""}`}
               >
                 Xem chung
                 {roomId && (
@@ -740,7 +822,12 @@ const Watch = () => {
 
             {sidebarTab === "info" && (
               <div className="flex flex-col gap-6 overflow-y-auto custom-scrollbar flex-1 min-h-0 pr-2 pb-6">
-                <WatchSidebar movie={movie} episodes={displayEpisodes} countryText={countryText} categoriesText={categoriesText} />
+                <WatchSidebar
+                  movie={movie}
+                  episodes={displayEpisodes}
+                  countryText={countryText}
+                  categoriesText={categoriesText}
+                />
                 <ActorSection actorsWithImages={actorsWithImages} variant="sidebar" />
               </div>
             )}
@@ -753,7 +840,7 @@ const Watch = () => {
                       roomId={roomId}
                       roomHostId={roomData?.hostUid}
                       onInfoClick={isHost ? () => setIsWatchTogetherModalOpen(true) : undefined}
-                      isActive={sidebarTab === "watch_together" || !isDesktop}
+                      isActive={sidebarTab === "watch_together"}
                       onUnreadChange={setUnreadCount}
                     />
                   </div>
