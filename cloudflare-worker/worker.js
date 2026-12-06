@@ -14,9 +14,11 @@ const DEFAULT_ALLOWED_ORIGINS = [
 
 const DEFAULT_ALLOWED_HOSTS = [
   "kkphimplayer7.com",
+  "kkphimplayer261206.com",
   "opstream11.com",
   "phimapi.com",
   "phimimg.com",
+  ""
 ];
 
 function getListFromEnv(env, key, fallback = []) {

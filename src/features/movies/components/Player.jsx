@@ -81,20 +81,27 @@ const Player = ({
   const effectiveSource = useMemo(() => {
     if (!source) return source;
 
+    // Cập nhật tên miền phát video V7 của KKphim (cả link M3U8 lẫn URL video bên trong link nhúng),
+    // giữ nguyên player.phimapi.com, giao thức, đường dẫn và các tham số khác.
+    let normalized = source.replace(
+      /v7\.kkphimplayer7\.com/gi,
+      "v7.kkphimplayer261206.com"
+    );
+
     // Phát trực tiếp từ CDN của nguồn phim.
     // Tất cả CDN hiện tại đều hỗ trợ CORS (*) nên trình duyệt có thể kết nối trực tiếp.
     // Không đi qua proxy vì có thể bị chặn IP datacenter (403/404).
     //
     // Chỉ cần chuẩn hóa http -> https để tránh lỗi Mixed Content trên production HTTPS.
-    if (source.startsWith("http://")) {
+    if (normalized.startsWith("http://")) {
       const isLocalhost =
-        source.includes("localhost") || source.includes("127.0.0.1");
+        normalized.includes("localhost") || normalized.includes("127.0.0.1");
       if (!isLocalhost) {
-        return source.replace("http://", "https://");
+        return normalized.replace("http://", "https://");
       }
     }
 
-    return source;
+    return normalized;
   }, [source]);
 
   const canUseIframe = useMemo(
@@ -679,7 +686,7 @@ const Player = ({
       <div className={containerClass} style={{ aspectRatio: "16 / 9" }}>
         <iframe
           title="player"
-          src={source}
+          src={effectiveSource}
           className="h-full w-full"
           allowFullScreen
           sandbox="allow-scripts allow-same-origin allow-presentation allow-popups allow-forms"
