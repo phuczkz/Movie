@@ -316,21 +316,22 @@ export const isSlowVodUrl = (url) => {
 };
 
 /**
- * Builds an ordered fallback chain of candidate URLs to load a movie poster/thumb.
+ * Builds an ordered fallback chain of candidate URLs to load a movie poster/thumb,
+ * along with the count of leading candidates belonging to the primary orientation.
  * Prioritizes:
- * - Direct CDN for fast images (/uploads/movies/...)
+ * - Direct CDN / optimized URL for fast primary images (/uploads/movies/...)
  * - Worker proxy for slow/throttled VOD images (/upload/vod/...) to leverage edge cache
- * - Thumb/Landscape fallback of the EXACT same movie
- * - Alternate extensions (.jpg <-> .webp)
+ * - Alternate extensions (.jpg <-> .webp) of the primary image BEFORE switching orientation
+ * - Secondary image (thumb/poster) and its alternate extensions as a last resort
  * NOTE: Strictly avoids blind text-based TMDB search to prevent showing wrong movie posters.
  *
  * @param {Object} movie
  * @param {number} [width=360]
  * @param {number} [quality=80]
  * @param {"poster"|"thumb"} [preferred="poster"]
- * @returns {string[]}
+ * @returns {{ chain: string[], primaryCount: number }}
  */
-export const getMoviePosterFallbackChain = (
+export const getMoviePosterFallbackGroups = (
   movie,
   width = 360,
   quality = 80,
@@ -357,7 +358,7 @@ export const getMoviePosterFallbackChain = (
   const primary = preferred === "thumb" ? (rawThumb || rawPoster) : (rawPoster || rawThumb);
   const secondary = primary === rawPoster ? rawThumb : rawPoster;
 
-  // 1. Process primary image candidate
+  // 1. Process primary image candidates (keep same orientation first)
   if (primary) {
     if (isSlowVodUrl(primary)) {
       // Đối với link upload/vod/ bị nghẽn:
@@ -365,7 +366,7 @@ export const getMoviePosterFallbackChain = (
       if (STREAM_PROXY && isDirectCdnUrl(primary)) {
         add(buildImageProxyUrl(primary));
       }
-      // Tiếp theo là link gốc (sẽ bị timeout 2.0s kiểm soát ngắt kết nối)
+      // Tiếp theo là link gốc
       add(primary);
     } else {
       // Link nhanh (/uploads/movies/...): ưu tiên trực tiếp từ CDN gốc
@@ -374,10 +375,14 @@ export const getMoviePosterFallbackChain = (
       if (STREAM_PROXY && isDirectCdnUrl(primary)) {
         add(buildImageProxyUrl(primary));
       }
+      // Thử các đuôi mở rộng thay thế (.jpg <-> .webp) của chính ảnh primary trước khi fallback sang ảnh khác hướng
+      getAlternateExtensionUrls(primary).forEach(add);
     }
   }
 
-  // 2. Process secondary image candidate (thumb nếu đang lấy poster, hoặc poster nếu đang lấy thumb)
+  const primaryCount = chain.length;
+
+  // 2. Process secondary image candidates only as a last resort after all primary candidates fail
   if (secondary && secondary !== primary) {
     if (isSlowVodUrl(secondary)) {
       if (STREAM_PROXY && isDirectCdnUrl(secondary)) {
@@ -385,22 +390,30 @@ export const getMoviePosterFallbackChain = (
       }
       add(secondary);
     } else {
-      // Nếu secondary là ảnh nhanh (/uploads/movies/...), nó là ứng viên cực tốt
       add(getOptimizedPoster(secondary, width, quality));
       add(secondary);
       if (STREAM_PROXY && isDirectCdnUrl(secondary)) {
         add(buildImageProxyUrl(secondary));
       }
+      getAlternateExtensionUrls(secondary).forEach(add);
     }
   }
 
-  // 3. Cuối cùng mới thử các đuôi mở rộng thay thế (.jpg <-> .webp) nếu các link ảnh chuẩn ở trên đều lỗi
-  if (primary && !isSlowVodUrl(primary)) {
-    getAlternateExtensionUrls(primary).forEach(add);
-  }
-  if (secondary && secondary !== primary && !isSlowVodUrl(secondary)) {
-    getAlternateExtensionUrls(secondary).forEach(add);
-  }
-
-  return chain;
+  return { chain, primaryCount };
 };
+
+/**
+ * Builds an ordered fallback chain of candidate URLs to load a movie poster/thumb.
+ *
+ * @param {Object} movie
+ * @param {number} [width=360]
+ * @param {number} [quality=80]
+ * @param {"poster"|"thumb"} [preferred="poster"]
+ * @returns {string[]}
+ */
+export const getMoviePosterFallbackChain = (
+  movie,
+  width = 360,
+  quality = 80,
+  preferred = "poster"
+) => getMoviePosterFallbackGroups(movie, width, quality, preferred).chain;

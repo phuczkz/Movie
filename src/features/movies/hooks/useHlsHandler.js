@@ -102,10 +102,10 @@ export const useHlsHandler = (source, isHls) => {
 
     const config = {
       // ── FORWARD BUFFER ──
-      // Giữ buffer ở mức tối ưu (30s desktop / 20s mobile) để tránh vượt ngưỡng bộ nhớ MSE SourceBuffer
-      // của trình duyệt (tránh QuotaExceededError gây rớt frame video trong khi audio vẫn nạp tiếp).
-      maxBufferLength: isMobile ? 20 : 30,
-      maxMaxBufferLength: isMobile ? 40 : 60,
+      // Giữ buffer size tối đa (60MB desktop / 30MB mobile) để tránh vượt ngưỡng MSE SourceBuffer (QuotaExceededError),
+      // đồng thời nới maxBufferLength / maxMaxBufferLength để tích thêm đệm dự phòng khi gặp đoạn .ts tải chậm (3-4s).
+      maxBufferLength: isMobile ? 25 : 45,
+      maxMaxBufferLength: isMobile ? 50 : 90,
       maxBufferSize: isMobile ? 30_000_000 : 60_000_000,
 
       // ── BACK BUFFER ──
@@ -125,38 +125,73 @@ export const useHlsHandler = (source, isHls) => {
       abrBandWidthUpFactor: 0.6,
       testBandwidth: true,
 
-      // ── LOADING — balanced timeouts for stable failure recovery ──
-      fragLoadingTimeOut: isKkphim ? 12000 : 30000,
-      fragLoadingMaxRetry: 10,
-      fragLoadingRetryDelay: 1000,
-      fragLoadingMaxRetryTimeout: 64000,
-      
-      manifestLoadingTimeOut: 10000,
-      manifestLoadingMaxRetry: 5,
-      levelLoadingTimeOut: 10000,
-      levelLoadingMaxRetry: 5,
+      // ── LOADING — tách riêng TTFB timeout và tổng thời gian tải segment (hls.js v1.6 LoadPolicy) ──
+      // Ngắt nhanh nếu server treo không phản hồi (TTFB), nhưng cho phép tải nốt .ts nếu dữ liệu vẫn đang chảy về.
+      fragLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: isKkphim ? 8000 : 10000,
+          maxLoadTimeMs: isKkphim ? 25000 : 40000,
+          timeoutRetry: {
+            maxNumRetry: 6,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 16000,
+            backoff: "exponential",
+          },
+          errorRetry: {
+            maxNumRetry: 10,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 32000,
+            backoff: "exponential",
+          },
+        },
+      },
+      manifestLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 10000,
+          maxLoadTimeMs: 15000,
+          timeoutRetry: {
+            maxNumRetry: 5,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 16000,
+            backoff: "exponential",
+          },
+          errorRetry: {
+            maxNumRetry: 5,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 16000,
+            backoff: "exponential",
+          },
+        },
+      },
+      playlistLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 10000,
+          maxLoadTimeMs: 15000,
+          timeoutRetry: {
+            maxNumRetry: 5,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 16000,
+            backoff: "exponential",
+          },
+          errorRetry: {
+            maxNumRetry: 5,
+            retryDelayMs: 1000,
+            maxRetryDelayMs: 16000,
+            backoff: "exponential",
+          },
+        },
+      },
       appendErrorMaxRetry: 5,
 
       // ── PERFORMANCE CORE ──
       enableWorker: true,
       lowLatencyMode: false,
       // progressive: false — Cực kỳ quan trọng với MPEG-TS (.ts)!
-      // Tránh việc audio nạp trước qua stream chunk trong khi video bị kẹt GOP/keyframe.
+      // Giữ XhrLoader mặc định để tránh audio nạp trước qua stream chunk trong khi video bị kẹt GOP/keyframe.
       progressive: false,
       startFragPrefetch: true,
       stretchShortVideoTrack: true,
       forceKeyFrameOnDiscontinuity: true,
-
-      // ── FETCH API — replaces xhrSetup ──
-      fetchSetup: (context, initParams) => {
-        return new Request(context.url, {
-          ...initParams,
-          signal: initParams.signal,
-          credentials: "omit",
-          mode: "cors",
-          cache: "default",
-        });
-      },
 
       // ── EARLY PLAYBACK TRIGGER ──
       maxStarvationDelay: 2.5,

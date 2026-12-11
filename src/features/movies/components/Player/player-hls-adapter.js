@@ -123,26 +123,14 @@ export function createHlsCustomType({
 
       // ── Error handling with auto-recovery ──
       hls.on(Hls.Events.ERROR, (_, data) => {
-        // Handle non-fatal errors that can cause A/V desync
+        // Handle non-fatal errors — let hls.js GapController handle buffer stalls cleanly
+        // without triggering synthetic seeking events while slow .ts segments are still downloading.
         if (!data.fatal) {
           if (
             data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
             data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR
           ) {
             console.debug("[HLS] Non-fatal recovery:", data.details);
-            // Khi gặp buffer stall, tự động nhích nhẹ playhead để vượt qua micro-gap
-            if (
-              data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR &&
-              videoEl &&
-              !videoEl.paused &&
-              !videoEl.seeking
-            ) {
-              try {
-                videoEl.currentTime += 0.05;
-              } catch {
-                /* ignore */
-              }
-            }
           }
           return;
         }

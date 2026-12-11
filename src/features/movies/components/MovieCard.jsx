@@ -620,8 +620,9 @@ const MovieCard = ({ movie, priority = false, suppressHover = false, showBadges 
 
   // Dùng useMemo để tránh gọi DOM API (window.innerWidth) mỗi lần render
   const isMobileSize = useMemo(() => isMobile(), []);
-  const posterWidth = priority ? (isMobileSize ? 300 : 480) : (isMobileSize ? 200 : 360);
-  const posterQuality = isMobileSize ? 70 : 80;
+  // Đồng bộ kích thước/chất lượng poster giữa Mobile, Tablet và Laptop để dùng chung URL cache và tránh miss cache wsrv.nl
+  const posterWidth = priority ? 480 : 360;
+  const posterQuality = 80;
 
   const onImageFallbackExhausted = useCallback(() => {
     setLoaded(true);

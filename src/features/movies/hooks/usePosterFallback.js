@@ -1,5 +1,5 @@
 import { useState, useRef, useMemo, useCallback, useEffect } from "react";
-import { getMoviePosterFallbackChain, isSlowVodUrl } from "@/utils/image-helper.js";
+import { getMoviePosterFallbackGroups, isSlowVodUrl } from "@/utils/image-helper.js";
 
 const DEFAULT_FALLBACK = "https://placehold.co/600x900/0f172a/94a3b8?text=loading";
 
@@ -63,8 +63,8 @@ export const usePosterFallback = (
 ) => {
   const { enabled = true, priority = false } = options;
 
-  const posterFallbackChain = useMemo(() => {
-    return getMoviePosterFallbackChain(movie, width, quality, preferred);
+  const { chain: posterFallbackChain, primaryCount } = useMemo(() => {
+    return getMoviePosterFallbackGroups(movie, width, quality, preferred);
   }, [movie, width, quality, preferred]);
 
   const [prevChain, setPrevChain] = useState(posterFallbackChain);
@@ -143,6 +143,16 @@ export const usePosterFallback = (
     }
   }, [currentSrc, fallbackUrl]);
 
+  const isLastPrimaryBeforeSecondary =
+    primaryCount > 0 &&
+    retryIndex === primaryCount - 1 &&
+    posterFallbackChain.length > primaryCount;
+  // Tránh timeout quá sớm trên Mobile làm nhảy từ ảnh dọc (poster) sang ảnh ngang (thumb).
+  // Chỉ chuyển sang secondary nhanh nếu thực sự lỗi (onerror), còn timeout sẽ chờ lâu hơn ở ứng viên primary cuối.
+  const timeoutMs = isLastPrimaryBeforeSecondary
+    ? (isSlowVodUrl(currentSrc) ? 10000 : 12000)
+    : (isSlowVodUrl(currentSrc) ? 3500 : 5000);
+
   // Bộ đếm Timeout cho từng candidate URL (chỉ kích hoạt khi enabled & theo hàng đợi giới hạn đồng thời)
   useEffect(() => {
     if (!enabled || !currentSrc || currentSrc === fallbackUrl) return;
@@ -209,9 +219,6 @@ export const usePosterFallback = (
           advanceToNext(currentSrc);
         };
 
-        // Với link upload/vod bị nghẽn: giới hạn 2200ms. Link khác 3500ms.
-        const timeoutMs = isSlowVodUrl(currentSrc) ? 2200 : 3500;
-
         timerRef.current = setTimeout(() => {
           if (isCancelled) return;
           cleanupTask();
@@ -246,7 +253,7 @@ export const usePosterFallback = (
       }
       cleanupTask();
     };
-  }, [enabled, priority, currentSrc, advanceToNext, fallbackUrl]);
+  }, [enabled, priority, currentSrc, advanceToNext, fallbackUrl, timeoutMs]);
 
   return {
     posterSrc: currentSrc,
